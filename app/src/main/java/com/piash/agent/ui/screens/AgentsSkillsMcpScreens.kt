@@ -135,7 +135,7 @@ fun MultiAgentAndToolsScreen(
                                 )
                             }
                             Text(
-                                text = "Coordinates Research -> Planner -> Coding -> Review -> Testing agents with concurrent file-lock protection.",
+                                text = "Coordinates Planner -> Research -> Coding -> Review -> Testing agents — each role runs its own model call — with concurrent file-lock protection.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -170,6 +170,8 @@ fun MultiAgentAndToolsScreen(
                         "RUNNING" -> CyanAccent
                         "COMPLETED" -> EmeraldAccent
                         "ERROR" -> ErrorRed
+                        "SKIPPED" -> AmberAccent
+                        "QUEUED" -> AmberAccent
                         else -> VioletAccent
                     }
 

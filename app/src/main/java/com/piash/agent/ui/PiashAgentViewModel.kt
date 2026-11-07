@@ -30,6 +30,7 @@ import com.piash.agent.domain.model.PendingPermissionRequest
 import com.piash.agent.domain.model.PermissionPolicy
 import com.piash.agent.domain.model.ProviderType
 import com.piash.agent.domain.model.ToolExecutionRecord
+import com.piash.agent.execution.GitIdentity
 import com.piash.agent.execution.NativeWorkspaceEngine
 import com.piash.agent.execution.TaskExecutionResult
 import com.piash.agent.mcp.McpClientManager
@@ -83,9 +84,21 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
     val keyVault = SecureKeyVault(appContext)
     val workspaceEngine = NativeWorkspaceEngine()
     val skillsManager = SkillsManager(appContext, dao)
-    val toolRegistry = ToolRegistry(appContext, dao, workspaceEngine)
+    val toolRegistry = ToolRegistry(appContext, dao, workspaceEngine, keyVault)
     val providerGateway = AiProviderGateway(keyVault)
     val orchestrator = AgentOrchestrator(providerGateway, toolRegistry, workspaceEngine)
+
+    init {
+        // Real-Git plumbing: commits use the Settings author identity, and
+        // push/pull use the HTTPS token from the encrypted vault. The engine
+        // reads both lazily through these providers, so Settings changes take
+        // effect without rebuilding any component.
+        workspaceEngine.gitIdentityProvider = {
+            val s = settingsState.value
+            GitIdentity(s.gitAuthorName, s.gitAuthorEmail)
+        }
+        workspaceEngine.gitTokenProvider = { keyVault.getGitToken() }
+    }
     private val backupManager = BackupManager(appContext, dao, keyVault, preferencesStore)
 
     private val projectsBaseDir = File(appContext.filesDir, "projects").apply { mkdirs() }
@@ -606,6 +619,7 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
                         activeSkills = skills.value,
                         roleModels = settings.agentModels,
                         toolPolicies = settings.toolPolicies,
+                        maxIterations = settings.maxIterations,
                         timeoutSeconds = settings.timeoutSeconds,
                         onUpdate = { step ->
                             _agentStatusText.value = step.phaseLabel
@@ -859,9 +873,12 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
         val proj = project ?: return
         viewModelScope.launch(Dispatchers.IO) {
             val root = File(proj.rootPath).apply { mkdirs() }
-            workspaceEngine.initVcsIfNeeded(root)
+            // NOTE: no VCS auto-init here — the snapshot VCS is retired. Git
+            // reports below come from the REAL .git (GitService returns a
+            // "not a Git repository" message when none exists yet); projects
+            // get a repository via the git_init tool or the Project tab.
             val items = root.walkTopDown()
-                .onEnter { it.name != ".piash_git" }
+                .onEnter { it.name != ".piash_git" && it.name != ".git" }
                 .filter { it != root }
                 .map { f ->
                     WorkspaceFileItem(
@@ -898,9 +915,55 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
     fun commitProjectChanges(commitMessage: String) {
         val proj = _activeProject.value ?: return
         viewModelScope.launch(Dispatchers.IO) {
-            val result = workspaceEngine.gitCommit(File(proj.rootPath), commitMessage.ifBlank { "feat: update project files" })
-            refreshProjectWorkspace(proj)
-            _statusBanner.value = result
+            try {
+                val result = workspaceEngine.gitCommit(File(proj.rootPath), commitMessage.ifBlank { "feat: update project files" })
+                refreshProjectWorkspace(proj)
+                _statusBanner.value = result
+            } catch (e: Exception) {
+                _errorBanner.value = "Git commit failed: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    /** Project tab > Git: initialize a REAL Git repository (.git) in this project. */
+    fun gitInitProject() {
+        val proj = _activeProject.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val msg = workspaceEngine.gitInit(File(proj.rootPath))
+                refreshProjectWorkspace(proj)
+                _statusBanner.value = msg
+            } catch (e: Exception) {
+                _errorBanner.value = "Git init failed: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    /** Project tab > Git: push current branch to origin (HTTPS + vault token). */
+    fun gitPushProject() {
+        val proj = _activeProject.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val msg = workspaceEngine.gitPush(File(proj.rootPath))
+                refreshProjectWorkspace(proj)
+                _statusBanner.value = msg
+            } catch (e: Exception) {
+                _errorBanner.value = "Git push failed: ${e.localizedMessage}"
+            }
+        }
+    }
+
+    /** Project tab > Git: pull current branch from origin (HTTPS + vault token). */
+    fun gitPullProject() {
+        val proj = _activeProject.value ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val msg = workspaceEngine.gitPull(File(proj.rootPath))
+                refreshProjectWorkspace(proj)
+                _statusBanner.value = msg
+            } catch (e: Exception) {
+                _errorBanner.value = "Git pull failed: ${e.localizedMessage}"
+            }
         }
     }
 
@@ -908,6 +971,7 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
         val proj = _activeProject.value ?: return
         if (branchName.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
+            try {
             val msg = workspaceEngine.createOrSwitchBranch(File(proj.rootPath), branchName)
             val current = workspaceEngine.getCurrentBranch(File(proj.rootPath))
             val updated = proj.copy(gitBranch = current, updatedAt = System.currentTimeMillis())
@@ -915,6 +979,9 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
             _activeProject.value = updated
             refreshProjectWorkspace(updated)
             _statusBanner.value = msg
+            } catch (e: Exception) {
+                _errorBanner.value = "Git branch failed: ${e.localizedMessage}"
+            }
         }
     }
 
@@ -1221,6 +1288,26 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     // Provider & Settings Actions
+    /**
+     * Settings > Git Integration: author identity goes to preferences;
+     * the HTTPS token goes ONLY to the encrypted vault (never logged, never
+     * included in backup exports — same rule as provider API keys).
+     */
+    fun saveGitSettings(authorName: String, authorEmail: String, token: String) {
+        viewModelScope.launch {
+            preferencesStore.setGitAuthor(authorName, authorEmail)
+        }
+        keyVault.saveGitToken(token)
+        _statusBanner.value = "Git settings saved (identity in preferences, token encrypted in Keystore vault)."
+    }
+
+    /** Settings > Web Search Providers: optional Tavily / Brave keys, vault-only. */
+    fun saveSearchApiKeys(tavilyKey: String, braveKey: String) {
+        keyVault.saveSearchApiKey(SecureKeyVault.SEARCH_SERVICE_TAVILY, tavilyKey)
+        keyVault.saveSearchApiKey(SecureKeyVault.SEARCH_SERVICE_BRAVE, braveKey)
+        _statusBanner.value = "Web search keys saved to the encrypted vault."
+    }
+
     fun saveProviderCredentials(provider: ProviderType, apiKey: String, endpointUrl: String) {
         keyVault.saveApiKey(provider, apiKey)
         if (endpointUrl.isNotBlank()) {

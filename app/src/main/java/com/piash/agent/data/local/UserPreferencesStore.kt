@@ -26,7 +26,10 @@ data class AgentSettingsState(
     val sessionCostLimitUsd: Double = 5.0,
     val autoCompactContext: Boolean = true,
     val agentModels: Map<AgentRole, String> = AgentRole.entries.associateWith { it.defaultModelId },
-    val toolPolicies: Map<String, PermissionPolicy> = emptyMap()
+    val toolPolicies: Map<String, PermissionPolicy> = emptyMap(),
+    /** Author/committer identity for real Git commits (Settings-editable). */
+    val gitAuthorName: String = "PiashAgent",
+    val gitAuthorEmail: String = "agent@piash.local"
 )
 
 class UserPreferencesStore(private val context: Context) {
@@ -41,6 +44,8 @@ class UserPreferencesStore(private val context: Context) {
         val MAX_TOKEN_BUDGET = intPreferencesKey("max_token_budget")
         val COST_LIMIT_USD = doublePreferencesKey("cost_limit_usd")
         val AUTO_COMPACT = booleanPreferencesKey("auto_compact")
+        val GIT_AUTHOR_NAME = stringPreferencesKey("git_author_name")
+        val GIT_AUTHOR_EMAIL = stringPreferencesKey("git_author_email")
     }
 
     val settingsFlow: Flow<AgentSettingsState> = context.dataStore.data.map { prefs ->
@@ -73,7 +78,9 @@ class UserPreferencesStore(private val context: Context) {
             sessionCostLimitUsd = prefs[Keys.COST_LIMIT_USD] ?: 5.0,
             autoCompactContext = prefs[Keys.AUTO_COMPACT] ?: true,
             agentModels = roleMap,
-            toolPolicies = policies
+            toolPolicies = policies,
+            gitAuthorName = prefs[Keys.GIT_AUTHOR_NAME] ?: "PiashAgent",
+            gitAuthorEmail = prefs[Keys.GIT_AUTHOR_EMAIL] ?: "agent@piash.local"
         )
     }
 
@@ -100,6 +107,13 @@ class UserPreferencesStore(private val context: Context) {
     suspend fun setToolPolicy(toolName: String, policy: PermissionPolicy) {
         context.dataStore.edit { prefs ->
             prefs[stringPreferencesKey("policy_$toolName")] = policy.name
+        }
+    }
+
+    suspend fun setGitAuthor(name: String, email: String) {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.GIT_AUTHOR_NAME] = name.trim().ifBlank { "PiashAgent" }
+            prefs[Keys.GIT_AUTHOR_EMAIL] = email.trim().ifBlank { "agent@piash.local" }
         }
     }
 

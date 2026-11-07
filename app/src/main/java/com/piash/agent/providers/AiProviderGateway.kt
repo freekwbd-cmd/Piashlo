@@ -109,6 +109,22 @@ class AiProviderGateway(
      * Streams tokens from the configured provider with a 30-60s timeout window.
      * Rethrows CancellationException to preserve cooperative coroutine cancellation.
      */
+    /**
+     * Whether [modelId] can actually be called right now: the Firebase-backed
+     * Gemini provider needs a configured Firebase app in this build, Ollama
+     * needs no key, and every other provider needs a saved API key. The
+     * multi-agent orchestrator uses this to mark roles SKIPPED with a reason
+     * instead of failing mid-pipeline.
+     */
+    fun isModelConfigured(modelId: String): Boolean {
+        val spec = ModelCatalog.findById(modelId)
+        return when (spec.provider) {
+            ProviderType.GOOGLE_GEMINI -> keyVault.isFirebaseConfigured()
+            ProviderType.OLLAMA -> true
+            else -> keyVault.hasApiKey(spec.provider)
+        }
+    }
+
     fun streamCompletion(
         modelSpec: AiModelSpec,
         systemPrompt: String,

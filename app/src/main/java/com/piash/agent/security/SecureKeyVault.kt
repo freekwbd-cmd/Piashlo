@@ -96,6 +96,49 @@ class SecureKeyVault(context: Context) {
         return provider.defaultBaseUrl
     }
 
+    // ==========================================================================
+    // GIT HTTPS TOKEN (push/pull) — vault-only, never exported in backups
+    // ==========================================================================
+
+    /** Save the Git HTTPS personal access token. Blank clears it. */
+    fun saveGitToken(token: String) {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(KEY_GIT_TOKEN).commit()
+        } else {
+            prefs.edit().putString(KEY_GIT_TOKEN, encryptValue(trimmed)).commit()
+        }
+    }
+
+    /** The saved Git HTTPS token, or "" when none is configured. */
+    fun getGitToken(): String {
+        val stored = prefs.getString(KEY_GIT_TOKEN, null) ?: return ""
+        return decryptValue(stored)
+    }
+
+    fun hasGitToken(): Boolean = getGitToken().isNotBlank()
+
+    // ==========================================================================
+    // WEB SEARCH API KEYS (optional; keyless DuckDuckGo is the fallback)
+    // ==========================================================================
+
+    /** Save a web-search provider key (see SEARCH_SERVICE_* constants). Blank clears it. */
+    fun saveSearchApiKey(service: String, key: String) {
+        val trimmed = key.trim()
+        val prefKey = "search_key_${service.lowercase()}"
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(prefKey).commit()
+        } else {
+            prefs.edit().putString(prefKey, encryptValue(trimmed)).commit()
+        }
+    }
+
+    /** The saved key for [service], or "" when none is configured. */
+    fun getSearchApiKey(service: String): String {
+        val stored = prefs.getString("search_key_${service.lowercase()}", null) ?: return ""
+        return decryptValue(stored)
+    }
+
     fun maskKey(raw: String): String {
         if (raw.length <= 8) return if (raw.isEmpty()) "Not configured" else "••••••••"
         return "${raw.take(4)}••••••••${raw.takeLast(4)}"
@@ -142,6 +185,12 @@ class SecureKeyVault(context: Context) {
     }
 
     companion object {
+        private const val KEY_GIT_TOKEN = "git_https_token"
+
+        /** Web search providers whose API keys can be stored in the vault. */
+        const val SEARCH_SERVICE_TAVILY = "tavily"
+        const val SEARCH_SERVICE_BRAVE = "brave"
+
         /**
          * Enforces strict project sandbox path boundary to prevent path traversal attacks (`../`).
          */

@@ -55,11 +55,14 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `verify native git vcs engine status diff and commit`() = runBlocking {
+    fun `verify real git engine status diff and commit`() = runBlocking {
         val tempProject = Files.createTempDirectory("piash_git_test").toFile()
         try {
             val engine = NativeWorkspaceEngine()
-            engine.initVcsIfNeeded(tempProject)
+            assertFalse(engine.isGitRepository(tempProject))
+            val initMsg = engine.gitInit(tempProject)
+            assertTrue(initMsg.contains("Initialized"))
+            assertTrue(engine.isGitRepository(tempProject))
             assertEquals("main", engine.getCurrentBranch(tempProject))
 
             File(tempProject, "App.kt").writeText("fun main() {\n    println(\"v1\")\n}\n")
@@ -68,6 +71,10 @@ class ExampleUnitTest {
 
             val commitMsg = engine.gitCommit(tempProject, "feat: initial commit")
             assertTrue(commitMsg.contains("feat: initial commit"))
+
+            val log = engine.gitLog(tempProject)
+            assertTrue(log.contains("feat: initial commit"))
+            assertTrue(log.contains("PiashAgent <agent@piash.local>"))
 
             File(tempProject, "App.kt").writeText("fun main() {\n    println(\"v2\")\n}\n")
             val diff = engine.gitDiff(tempProject)

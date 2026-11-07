@@ -224,6 +224,131 @@ fun SettingsAndSecurityScreen(
                             }
                         }
                     }
+
+                    item {
+                        // Git Integration — real Git (JGit) identity + HTTPS token
+                        var gitNameInput by remember(settings.gitAuthorName) { mutableStateOf(settings.gitAuthorName) }
+                        var gitEmailInput by remember(settings.gitAuthorEmail) { mutableStateOf(settings.gitAuthorEmail) }
+                        var gitTokenInput by remember { mutableStateOf("") }
+                        val gitTokenMasked = viewModel.keyVault.maskKey(viewModel.keyVault.getGitToken())
+
+                        Surface(
+                            color = Color(0xFF101016),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("Git Integration (Real Git)", style = MaterialTheme.typography.titleMedium, color = CyanAccent)
+                                Text(
+                                    text = "Token Status: $gitTokenMasked",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (viewModel.keyVault.hasGitToken()) EmeraldAccent else AmberAccent
+                                )
+                                OutlinedTextField(
+                                    value = gitNameInput,
+                                    onValueChange = { gitNameInput = it },
+                                    label = { Text("Commit Author Name") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = gitEmailInput,
+                                    onValueChange = { gitEmailInput = it },
+                                    label = { Text("Commit Author Email") },
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = gitTokenInput,
+                                    onValueChange = { gitTokenInput = it },
+                                    label = { Text("Git HTTPS Token (GitHub PAT — for push/pull)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "Used as author/committer for git_commit and as the credential for git_push / git_pull against HTTPS remotes only. The token is encrypted in the Keystore vault and is never exported in backups.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = {
+                                        viewModel.saveGitSettings(gitNameInput, gitEmailInput, gitTokenInput)
+                                        gitTokenInput = ""
+                                    },
+                                    modifier = Modifier.align(Alignment.End)
+                                ) {
+                                    Text("Save Git Settings")
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        // Web Search Providers — optional keys; keyless DuckDuckGo otherwise
+                        var tavilyInput by remember { mutableStateOf("") }
+                        var braveInput by remember { mutableStateOf("") }
+                        val tavilyMasked = viewModel.keyVault.maskKey(
+                            viewModel.keyVault.getSearchApiKey(com.piash.agent.security.SecureKeyVault.SEARCH_SERVICE_TAVILY)
+                        )
+                        val braveMasked = viewModel.keyVault.maskKey(
+                            viewModel.keyVault.getSearchApiKey(com.piash.agent.security.SecureKeyVault.SEARCH_SERVICE_BRAVE)
+                        )
+
+                        Surface(
+                            color = Color(0xFF101016),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("Web Search Providers (Optional)", style = MaterialTheme.typography.titleMedium, color = CyanAccent)
+                                Text(
+                                    text = "Tavily: $tavilyMasked • Brave: $braveMasked",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                OutlinedTextField(
+                                    value = tavilyInput,
+                                    onValueChange = { tavilyInput = it },
+                                    label = { Text("Tavily API Key (optional)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                OutlinedTextField(
+                                    value = braveInput,
+                                    onValueChange = { braveInput = it },
+                                    label = { Text("Brave Search API Key (optional)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    singleLine = true,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    text = "When a key is saved, web_search and docs_lookup use that API. With no keys, search uses the keyless DuckDuckGo HTML endpoint, which may rate-limit.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Button(
+                                    onClick = {
+                                        viewModel.saveSearchApiKeys(tavilyInput, braveInput)
+                                        tavilyInput = ""
+                                        braveInput = ""
+                                    },
+                                    modifier = Modifier.align(Alignment.End)
+                                ) {
+                                    Text("Save Search Keys")
+                                }
+                            }
+                        }
+                    }
                 }
             }
 

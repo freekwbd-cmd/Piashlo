@@ -198,7 +198,7 @@ class McpClientManager(
             val root = workspaceRootProvider()
             val output = when (toolName) {
                 "mcp_workspace_summary" -> {
-                    val files = root.walkTopDown().filter { it.isFile && !it.path.contains(".piash_git") }.toList()
+                    val files = root.walkTopDown().filter { it.isFile && !it.path.contains(".piash_git") && !it.path.contains("/.git/") }.toList()
                     val totalBytes = files.sumOf { it.length() }
                     JSONObject().apply {
                         put("protocol", "MCP-2024-11-05")

@@ -15,10 +15,14 @@ import com.piash.agent.execution.NativeWorkspaceEngine
 import com.piash.agent.security.SecureKeyVault
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -30,13 +34,21 @@ data class ToolCallOutcome(
 )
 
 /**
- * Modular, extensible Tool Registry implementing 26 real native Android tools
+ * Modular, extensible Tool Registry implementing 33 real native Android tools
  * across File, Code, Project, Git, Web, and Android categories.
+ *
+ * Git tools operate on the project's REAL `.git` repository via JGit
+ * (see execution/GitService.kt) — the retired `.piash_git` snapshot store is
+ * not read or written. Web search is real network retrieval (Tavily / Brave
+ * when a key is saved in Settings, otherwise keyless DuckDuckGo HTML);
+ * docs_lookup retrieves excerpts from official documentation domains and
+ * returns failure honestly when retrieval fails — it contains no canned text.
  */
 class ToolRegistry(
     private val context: Context,
     private val dao: PiashDao,
-    private val workspaceEngine: NativeWorkspaceEngine
+    private val workspaceEngine: NativeWorkspaceEngine,
+    private val keyVault: SecureKeyVault
 ) {
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -71,16 +83,19 @@ class ToolRegistry(
         ToolSchema("run_task", ToolCategory.PROJECT, "Run a supported native task (verify, analyze, test, status, eval)", """{"command": "verify"}""", PermissionPolicy.AUTO_ALLOW),
 
         // GIT TOOLS
-        ToolSchema("git_status", ToolCategory.GIT, "Show modified, added, and untracked files in native project VCS", """{}""", PermissionPolicy.AUTO_ALLOW),
-        ToolSchema("git_diff", ToolCategory.GIT, "Generate unified diff of uncommitted workspace changes", """{"path": ""}""", PermissionPolicy.AUTO_ALLOW),
-        ToolSchema("git_log", ToolCategory.GIT, "Show commit history for the current project branch", """{"limit": 10}""", PermissionPolicy.AUTO_ALLOW),
-        ToolSchema("git_branch", ToolCategory.GIT, "List branches or create/switch to a new branch", """{"name": "feature/agent"}""", PermissionPolicy.AUTO_ALLOW),
-        ToolSchema("git_commit", ToolCategory.GIT, "Commit current workspace changes with a commit message", """{"message": "feat: implement module"}""", PermissionPolicy.ASK_APPROVAL),
+        ToolSchema("git_status", ToolCategory.GIT, "Show branch plus staged, unstaged, and untracked changes from the real Git repository (.git)", """{}""", PermissionPolicy.AUTO_ALLOW),
+        ToolSchema("git_diff", ToolCategory.GIT, "Unified diff of staged and working-tree changes against HEAD (real Git)", """{"path": ""}""", PermissionPolicy.AUTO_ALLOW),
+        ToolSchema("git_log", ToolCategory.GIT, "Show commit history with author and date for the current branch (real Git)", """{"limit": 10}""", PermissionPolicy.AUTO_ALLOW),
+        ToolSchema("git_branch", ToolCategory.GIT, "List branches, or create and switch to a branch (create/switch asks for approval)", """{"name": "feature/agent"}""", PermissionPolicy.ASK_APPROVAL),
+        ToolSchema("git_commit", ToolCategory.GIT, "Stage all changes and commit them to the real Git repository", """{"message": "feat: implement module"}""", PermissionPolicy.ASK_APPROVAL),
+        ToolSchema("git_init", ToolCategory.GIT, "Initialize a real Git repository (.git, branch main) in a project that has none", """{}""", PermissionPolicy.ASK_APPROVAL),
+        ToolSchema("git_push", ToolCategory.GIT, "Push the current branch to the origin HTTPS remote using the token saved in Settings", """{}""", PermissionPolicy.ASK_APPROVAL),
+        ToolSchema("git_pull", ToolCategory.GIT, "Pull the current branch from the origin HTTPS remote using the token saved in Settings", """{}""", PermissionPolicy.ASK_APPROVAL),
 
         // WEB TOOLS
-        ToolSchema("web_search", ToolCategory.WEB, "Search public technical knowledge & documentation with source citations", """{"query": "Kotlin Coroutines Flow"}""", PermissionPolicy.AUTO_ALLOW),
+        ToolSchema("web_search", ToolCategory.WEB, "Search the public web (Tavily/Brave when a key is saved in Settings, otherwise keyless DuckDuckGo) and return results with source URLs", """{"query": "Kotlin Coroutines Flow"}""", PermissionPolicy.AUTO_ALLOW),
         ToolSchema("fetch_webpage", ToolCategory.WEB, "Fetch a public HTTPS webpage and extract readable text", """{"url": "https://kotlinlang.org"}""", PermissionPolicy.ASK_APPROVAL),
-        ToolSchema("docs_lookup", ToolCategory.WEB, "Look up Android, Kotlin, Jetpack Compose, or MCP reference docs", """{"topic": "Jetpack Compose StateFlow"}""", PermissionPolicy.AUTO_ALLOW),
+        ToolSchema("docs_lookup", ToolCategory.WEB, "Retrieve excerpts from official documentation sites (developer.android.com, kotlinlang.org, docs.oracle.com, developer.mozilla.org) with source URLs", """{"topic": "Jetpack Compose StateFlow"}""", PermissionPolicy.AUTO_ALLOW),
 
         // ANDROID TOOLS
         ToolSchema("clipboard_copy", ToolCategory.ANDROID, "Copy generated code or output to Android system clipboard", """{"text": "..."}""", PermissionPolicy.AUTO_ALLOW),
@@ -163,7 +178,7 @@ class ToolRegistry(
                     require(target.exists()) { "Directory not found: $sub" }
                     target.walkTopDown()
                         .maxDepth(3)
-                        .filter { !it.path.contains(".piash_git") && it != projectRoot }
+                        .filter { !it.path.contains(".piash_git") && !it.path.contains("/.git") && it != projectRoot }
                         .map {
                             val rel = it.relativeTo(projectRoot).path
                             if (it.isDirectory) "[DIR]  $rel/" else "[FILE] $rel (${it.length()} B)"
@@ -174,7 +189,7 @@ class ToolRegistry(
                 "search_files" -> {
                     val q = args.optString("query", "").lowercase()
                     projectRoot.walkTopDown()
-                        .onEnter { it.name != ".piash_git" }
+                        .onEnter { it.name != ".piash_git" && it.name != ".git" }
                         .filter { it.isFile && it.name.lowercase().contains(q) }
                         .map { it.relativeTo(projectRoot).path }
                         .joinToString("\n")
@@ -185,7 +200,7 @@ class ToolRegistry(
                     require(pattern.isNotBlank()) { "Provide 'pattern' or 'symbol' to search." }
                     val matches = mutableListOf<String>()
                     projectRoot.walkTopDown()
-                        .onEnter { it.name != ".piash_git" }
+                        .onEnter { it.name != ".piash_git" && it.name != ".git" }
                         .filter { it.isFile && it.length() < 200_000L }
                         .forEach { f ->
                             val rel = f.relativeTo(projectRoot).path
@@ -290,9 +305,12 @@ class ToolRegistry(
                     }
                 }
                 "git_commit" -> {
-                    val msg = args.optString("message", "chore: workspace snapshot")
+                    val msg = args.optString("message", "chore: workspace update")
                     workspaceEngine.gitCommit(projectRoot, msg)
                 }
+                "git_init" -> workspaceEngine.gitInit(projectRoot)
+                "git_push" -> workspaceEngine.gitPush(projectRoot)
+                "git_pull" -> workspaceEngine.gitPull(projectRoot)
                 "web_search" -> {
                     val query = args.optString("query", "Kotlin Android")
                     performPublicWebSearch(query)
@@ -480,58 +498,281 @@ class ToolRegistry(
                 )
             }
         }
-        workspaceEngine.initVcsIfNeeded(projectRoot)
-        workspaceEngine.gitCommit(projectRoot, "chore: initialize $template project template")
-        return "Initialized '$template' starter files and created initial Git commit in '${projectRoot.name}'."
+        val gitNote = runCatching {
+            workspaceEngine.gitInit(projectRoot)
+            workspaceEngine.gitCommit(projectRoot, "chore: initialize $template project template")
+        }.fold(
+            onSuccess = { "Real Git repository initialized with an initial commit." },
+            onFailure = { "Starter files created, but Git initialization failed: ${it.message}" }
+        )
+        return "Initialized '$template' starter files in '${projectRoot.name}'. $gitNote"
     }
 
+    // ==========================================================================
+    // WEB SEARCH — real retrieval only.
+    // Priority: Tavily key (Settings) -> Brave key (Settings) -> keyless
+    // DuckDuckGo HTML endpoint. Every result carries its source URL.
+    // ==========================================================================
+
+    private data class SearchHit(val title: String, val url: String, val snippet: String)
+
+    private data class SearchOutcome(val providerLabel: String, val hits: List<SearchHit>)
+
+    /** Backing implementation for the web_search tool. Throws on total failure. */
     private fun performPublicWebSearch(query: String): String {
-        return try {
-            val encoded = URLEncoder.encode(query, "UTF-8")
-            val url = "https://en.wikipedia.org/api/rest_v1/page/summary/${encoded.replace("+", "_")}"
-            val req = Request.Builder().url(url).header("User-Agent", "PiashAgent/1.0").build()
-            httpClient.newCall(req).execute().use { resp ->
-                if (resp.isSuccessful) {
-                    val json = JSONObject(resp.body?.string().orEmpty())
-                    val title = json.optString("title", query)
-                    val extract = json.optString("extract", "")
-                    val pageUrl = json.optJSONObject("content_urls")?.optJSONObject("desktop")?.optString("page")
-                        ?: "https://en.wikipedia.org/wiki/$encoded"
-                    if (extract.isNotBlank()) {
-                        return "Search Summary for '$title':\n$extract\n\nCitation: $pageUrl"
+        val outcome = performSearch(query, restrictDomains = emptyList())
+        return buildString {
+            appendLine("Web search results for \"$query\" (via ${outcome.providerLabel}):")
+            outcome.hits.forEachIndexed { idx, hit ->
+                appendLine()
+                appendLine("${idx + 1}. ${hit.title}")
+                appendLine("   Source: ${hit.url}")
+                if (hit.snippet.isNotBlank()) appendLine("   ${hit.snippet}")
+            }
+        }.trimEnd()
+    }
+
+    private fun performSearch(query: String, restrictDomains: List<String>): SearchOutcome {
+        val tavilyKey = keyVault.getSearchApiKey(SecureKeyVault.SEARCH_SERVICE_TAVILY)
+        if (tavilyKey.isNotBlank()) return searchViaTavily(tavilyKey, query, restrictDomains)
+
+        val braveKey = keyVault.getSearchApiKey(SecureKeyVault.SEARCH_SERVICE_BRAVE)
+        if (braveKey.isNotBlank()) return searchViaBrave(braveKey, query, restrictDomains)
+
+        return searchViaDuckDuckGo(query, restrictDomains)
+    }
+
+    private fun searchViaTavily(apiKey: String, query: String, restrictDomains: List<String>): SearchOutcome {
+        val body = JSONObject().apply {
+            put("api_key", apiKey)
+            put("query", query)
+            put("max_results", 6)
+            put("search_depth", "basic")
+            if (restrictDomains.isNotEmpty()) {
+                put("include_domains", JSONArray(restrictDomains))
+            }
+        }
+        val req = Request.Builder()
+            .url("https://api.tavily.com/search")
+            .header("User-Agent", BROWSER_UA)
+            .post(body.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { "Tavily search failed (HTTP ${resp.code}). Check the API key in Settings." }
+            val results = JSONObject(text).optJSONArray("results") ?: JSONArray()
+            val hits = mutableListOf<SearchHit>()
+            for (idx in 0 until results.length()) {
+                val item = results.optJSONObject(idx) ?: continue
+                val url = item.optString("url")
+                if (url.isBlank()) continue
+                hits.add(
+                    SearchHit(
+                        title = item.optString("title").ifBlank { url },
+                        url = url,
+                        snippet = decodeHtmlEntities(item.optString("content")).take(400)
+                    )
+                )
+            }
+            check(hits.isNotEmpty()) { "Tavily returned no results for \"$query\"." }
+            return SearchOutcome("Tavily", hits)
+        }
+    }
+
+    private fun searchViaBrave(apiKey: String, query: String, restrictDomains: List<String>): SearchOutcome {
+        val effectiveQuery = if (restrictDomains.isEmpty()) {
+            query
+        } else {
+            "$query (" + restrictDomains.joinToString(" OR ") { "site:$it" } + ")"
+        }
+        val url = "https://api.search.brave.com/res/v1/web/search?q=" +
+            URLEncoder.encode(effectiveQuery, "UTF-8") + "&count=6"
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("X-Subscription-Token", apiKey)
+            .header("User-Agent", BROWSER_UA)
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) { "Brave Search failed (HTTP ${resp.code}). Check the API key in Settings." }
+            val results = JSONObject(text).optJSONObject("web")?.optJSONArray("results") ?: JSONArray()
+            val hits = mutableListOf<SearchHit>()
+            for (idx in 0 until results.length()) {
+                val item = results.optJSONObject(idx) ?: continue
+                val hitUrl = item.optString("url")
+                if (hitUrl.isBlank()) continue
+                hits.add(
+                    SearchHit(
+                        title = decodeHtmlEntities(item.optString("title")).ifBlank { hitUrl },
+                        url = hitUrl,
+                        snippet = decodeHtmlEntities(item.optString("description")).take(400)
+                    )
+                )
+            }
+            val filtered = if (restrictDomains.isEmpty()) hits else hits.filter { h -> restrictDomains.any { d -> h.url.contains(d) } }
+            check(filtered.isNotEmpty()) { "Brave Search returned no usable results for \"$query\"." }
+            return SearchOutcome("Brave Search", filtered)
+        }
+    }
+
+    /**
+     * Keyless search via DuckDuckGo's HTML endpoint. The endpoint answers with
+     * a bot-check / rate-limit page (HTTP 202/403 or a results page with zero
+     * parseable results) when it throttles — that is reported as a failure
+     * with guidance, never disguised as results.
+     */
+    private fun searchViaDuckDuckGo(query: String, restrictDomains: List<String>): SearchOutcome {
+        val effectiveQuery = if (restrictDomains.isEmpty()) {
+            query
+        } else {
+            "$query (" + restrictDomains.joinToString(" OR ") { "site:$it" } + ")"
+        }
+        val url = "https://html.duckduckgo.com/html/?q=" + URLEncoder.encode(effectiveQuery, "UTF-8")
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", BROWSER_UA)
+            .header("Accept", "text/html")
+            .build()
+        httpClient.newCall(req).execute().use { resp ->
+            val html = resp.body?.string().orEmpty()
+            check(resp.isSuccessful) {
+                "DuckDuckGo search failed (HTTP ${resp.code}) — the keyless endpoint may be rate-limiting. " +
+                    "Add a free Tavily or Brave Search API key in Settings > AI Providers > Web Search for reliable results."
+            }
+            val anchors = ANCHOR_REGEX.findAll(html).toList()
+            val titles = mutableListOf<Pair<String, String>>() // href -> title text
+            val snippets = mutableListOf<String>()
+            for (m in anchors) {
+                val tag = m.groupValues[1]
+                val inner = stripTags(m.groupValues[2]).trim()
+                when {
+                    tag.contains("result__a") -> {
+                        val href = HREF_REGEX.find(tag)?.groupValues?.get(1).orEmpty()
+                        titles.add(href to decodeHtmlEntities(inner))
                     }
+                    tag.contains("result__snippet") -> snippets.add(decodeHtmlEntities(inner))
                 }
             }
-            lookupDeveloperDocs(query)
-        } catch (e: Exception) {
-            lookupDeveloperDocs(query)
+            val hits = titles.mapIndexedNotNull { idx, (href, title) ->
+                val realUrl = resolveDuckDuckGoUrl(href)
+                if (realUrl.isBlank() || title.isBlank()) null
+                else SearchHit(title = title, url = realUrl, snippet = snippets.getOrNull(idx)?.take(400) ?: "")
+            }
+            val filtered = if (restrictDomains.isEmpty()) hits else hits.filter { h -> restrictDomains.any { d -> h.url.contains(d) } }
+            check(filtered.isNotEmpty()) {
+                "DuckDuckGo returned no parseable results (possible bot-check or rate limit). " +
+                    "Add a free Tavily or Brave Search API key in Settings > AI Providers > Web Search for reliable results."
+            }
+            return SearchOutcome("DuckDuckGo (keyless)", filtered.take(6))
         }
+    }
+
+    /** DDG result links are redirect wrappers: /l/?uddg=<encoded real URL>. */
+    private fun resolveDuckDuckGoUrl(href: String): String {
+        var candidate = href.trim()
+        if (candidate.startsWith("//")) candidate = "https:$candidate"
+        val uddg = Regex("[?&]uddg=([^&]+)").find(candidate)?.groupValues?.get(1)
+        if (uddg != null) {
+            candidate = runCatching { URLDecoder.decode(uddg, "UTF-8") }.getOrDefault(candidate)
+        }
+        return if (candidate.startsWith("http://") || candidate.startsWith("https://")) candidate else ""
     }
 
     private fun fetchPublicWebpage(url: String): String {
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "PiashAgent-Android/1.0")
+            .header("User-Agent", BROWSER_UA)
             .build()
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            val stripped = raw
-                .replace(Regex("(?s)<script.*?</script>"), " ")
-                .replace(Regex("(?s)<style.*?</style>"), " ")
-                .replace(Regex("<[^>]+>"), " ")
+            val title = TITLE_REGEX.find(raw)?.groupValues?.get(1)
+                ?.let { decodeHtmlEntities(stripTags(it)).trim() }
+                .orEmpty()
+            val text = decodeHtmlEntities(stripTags(raw))
                 .replace(Regex("\\s+"), " ")
                 .trim()
-            return "Source URL: $url (HTTP ${resp.code})\n\n${stripped.take(2500)}"
+            return buildString {
+                appendLine("Source URL: $url (HTTP ${resp.code})")
+                if (title.isNotBlank()) appendLine("Page title: $title")
+                appendLine()
+                append(text.take(MAX_WEBPAGE_CHARS))
+            }.trimEnd()
         }
     }
 
+    /**
+     * Targeted documentation retrieval: searches ONLY the official docs
+     * domains in [DOC_DOMAINS], then fetches the top pages and returns real
+     * excerpts with source URLs. Any failure is returned as a failure — this
+     * function contains no pre-written documentation content.
+     */
     private fun lookupDeveloperDocs(topic: String): String {
-        return """
-            Documentation Reference — $topic
-            • Official Kotlin Docs: https://kotlinlang.org/docs/home.html
-            • Android Jetpack Guide: https://developer.android.com/jetpack
-            • Model Context Protocol Spec: https://modelcontextprotocol.io/introduction
-            • Summary: Use structured concurrency (CoroutineScope / viewModelScope), immutable StateFlow state containers, and sandboxed file I/O via Android Storage Access Framework or app-private filesDir.
-        """.trimIndent()
+        val outcome = try {
+            performSearch("$topic documentation", DOC_DOMAINS)
+        } catch (e: Exception) {
+            return "Documentation lookup failed for \"$topic\": ${e.message ?: "network error"}. " +
+                "No documentation content is bundled with PiashAgent, so nothing can be shown offline."
+        }
+        val inDomain = outcome.hits.filter { hit -> DOC_DOMAINS.any { hit.url.contains(it) } }.take(3)
+        if (inDomain.isEmpty()) {
+            return "Documentation lookup for \"$topic\" found no pages on the official documentation domains " +
+                "(${DOC_DOMAINS.joinToString(", ")}) via ${outcome.providerLabel}. Try web_search with a more specific query."
+        }
+        return buildString {
+            appendLine("Documentation results for \"$topic\" (via ${outcome.providerLabel}, official domains only):")
+            var budget = MAX_DOCS_TOTAL_CHARS
+            for (hit in inDomain) {
+                if (budget <= 0) break
+                appendLine()
+                appendLine("=== ${hit.title} ===")
+                appendLine("Source: ${hit.url}")
+                val excerpt = runCatching {
+                    val page = fetchPublicWebpage(hit.url)
+                    // Drop the fetch header lines; keep the readable body.
+                    page.lineSequence().drop(2).joinToString("\n").trim()
+                }.getOrElse { "(page fetch failed: ${it.message})" }
+                val slice = excerpt.take(minOf(1600, budget))
+                appendLine(slice)
+                budget -= slice.length
+            }
+        }.trimEnd()
+    }
+
+    private fun stripTags(html: String): String =
+        html.replace(SCRIPT_STYLE_REGEX, " ")
+            .replace(TAG_REGEX, " ")
+
+    private fun decodeHtmlEntities(text: String): String =
+        text.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&apos;", "'")
+            .replace("&nbsp;", " ")
+            .replace(NUMERIC_ENTITY_REGEX) { m ->
+                m.groupValues[1].toIntOrNull()?.let { code -> code.toChar().toString() } ?: m.value
+            }
+
+    companion object {
+        private const val BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        private const val MAX_WEBPAGE_CHARS = 3500
+        private const val MAX_DOCS_TOTAL_CHARS = 4500
+
+        private val DOC_DOMAINS = listOf(
+            "developer.android.com",
+            "kotlinlang.org",
+            "docs.oracle.com",
+            "developer.mozilla.org"
+        )
+
+        private val ANCHOR_REGEX = Regex("(<a\\b[^>]*>)(.*?)</a>", RegexOption.DOT_MATCHES_ALL)
+        private val HREF_REGEX = Regex("href=\"([^\"]+)\"")
+        private val TITLE_REGEX = Regex("<title[^>]*>(.*?)</title>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        private val SCRIPT_STYLE_REGEX = Regex("(?is)<(script|style)[^>]*>.*?</\\1>")
+        private val TAG_REGEX = Regex("<[^>]+>")
+        private val NUMERIC_ENTITY_REGEX = Regex("&#(\\d+);")
     }
 }

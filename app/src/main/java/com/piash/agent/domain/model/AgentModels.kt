@@ -347,7 +347,7 @@ data class PendingPermissionRequest(
 data class AgentTaskStatus(
     val role: AgentRole,
     val assignedModelId: String,
-    val state: String, // IDLE, RUNNING, COMPLETED, ERROR
+    val state: String, // IDLE, QUEUED, RUNNING, COMPLETED, ERROR, SKIPPED, FAILED
     val currentStep: String,
     val lockedFiles: List<String> = emptyList(),
     val lastSummary: String = ""

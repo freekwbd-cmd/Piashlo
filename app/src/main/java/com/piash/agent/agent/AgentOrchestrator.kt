@@ -17,12 +17,15 @@ import com.piash.agent.security.SecureKeyVault
 import com.piash.agent.tools.ToolRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -116,7 +119,7 @@ class AgentOrchestrator(
 
             // Gather workspace file tree summary
             val workspaceFiles = projectRoot.walkTopDown()
-                .onEnter { it.name != ".piash_git" }
+                .onEnter { it.name != ".piash_git" && it.name != ".git" }
                 .filter { it.isFile }
                 .map { "${it.relativeTo(projectRoot).path} (${it.length()} B)" }
                 .toList()
@@ -279,9 +282,22 @@ class AgentOrchestrator(
     }
 
     /**
-     * Multi-Agent Orchestration Pipeline:
-     * Sequentially coordinates Planner -> Research -> Coding -> Review -> Testing agents
-     * with file lock conflict prevention and live status updates.
+     * Multi-Agent Orchestration Pipeline — REAL per-role execution.
+     *
+     * Pipeline order: Planner -> Research -> Coding -> Review -> Testing.
+     * Every role makes its OWN gateway call with that role's configured model
+     * (Settings per-role model selection) and a role-specific system prompt;
+     * each role's output feeds the next role's context, bounded by truncation.
+     * Research may use READ-ONLY tools in a small bounded loop; Coding uses
+     * the full tool engine with the existing permission gates and file locks.
+     *
+     * Guardrails: [maxIterations] is the TOTAL model-call budget across all
+     * roles (Coding stops early to reserve calls for Review/Testing once it
+     * has made changes). Cancellation halts the pipeline between roles. A role
+     * whose provider is not configured is marked SKIPPED with a reason —
+     * except Coding, which is mandatory: if it is not configured the pipeline
+     * stops with a clear message and preserves the earlier roles' output.
+     * Single-agent mode ([executeAgentLoop]) is unaffected.
      */
     suspend fun runMultiAgentOrchestration(
         goal: String,
@@ -289,6 +305,7 @@ class AgentOrchestrator(
         activeSkills: List<SkillEntity>,
         roleModels: Map<AgentRole, String>,
         toolPolicies: Map<String, PermissionPolicy>,
+        maxIterations: Int,
         timeoutSeconds: Int,
         onUpdate: suspend (AgentStepUpdate) -> Unit
     ): AgentStepUpdate {
@@ -301,98 +318,276 @@ class AgentOrchestrator(
         var totalCost = 0.0
         val timeoutMs = (timeoutSeconds * 1000L).coerceIn(30_000L, 60_000L)
 
-        try {
-            // 1. RESEARCH AGENT: Inspect project & gather context
-            val researchModel = roleModels[AgentRole.RESEARCH_AGENT] ?: AgentRole.RESEARCH_AGENT.defaultModelId
-            updateRoleStatus(AgentRole.RESEARCH_AGENT, researchModel, "RUNNING", "Inspecting workspace structure & code")
-            thinking.appendLine("• [Research Agent] Inspecting workspace '${project.name}'…")
-            val inspectRecord = toolRegistry.executeTool(
-                toolName = "project_inspect",
-                argumentsJson = "{}",
-                projectId = project.id,
-                projectRoot = projectRoot,
-                agentRole = AgentRole.RESEARCH_AGENT
-            )
-            executedTools.add(inspectRecord)
-            updateRoleStatus(
-                AgentRole.RESEARCH_AGENT,
-                researchModel,
-                "COMPLETED",
-                "Indexed project structure (${inspectRecord.durationMs}ms)",
-                summary = inspectRecord.output.lines().take(3).joinToString(" • ")
-            )
+        val callBudget = maxIterations.coerceIn(1, 15)
+        var callsUsed = 0
 
+        val pipelineRoles = listOf(
+            AgentRole.PLANNER_AGENT,
+            AgentRole.RESEARCH_AGENT,
+            AgentRole.CODING_AGENT,
+            AgentRole.REVIEW_AGENT,
+            AgentRole.TESTING_AGENT
+        )
+        fun modelOf(role: AgentRole): String = roleModels[role] ?: role.defaultModelId
+        fun notConfiguredReason(role: AgentRole): String {
+            val spec = ModelCatalog.findById(modelOf(role))
+            return "'${spec.displayName}' (${spec.provider}) is not configured — add its API key in Settings > AI Providers."
+        }
+        fun deltaSummary(role: AgentRole, tokensBefore: Int, costBefore: Double): String =
+            "${modelOf(role)} • ${totalTokens - tokensBefore} tokens • " +
+                String.format(Locale.US, "$%.4f", totalCost - costBefore)
+
+        suspend fun push(phase: String, streaming: String) {
             onUpdate(
                 AgentStepUpdate(
-                    phaseLabel = "Planner Agent creating execution plan…",
-                    thinkingLog = thinking.toString(),
-                    streamingText = "### Multi-Agent Orchestration Active\n- **Research Agent**: Workspace indexed ✓",
+                    phaseLabel = phase,
+                    thinkingLog = thinking.toString().trim(),
+                    streamingText = streaming,
                     executedTools = executedTools.toList(),
                     fileDiffs = fileDiffs.toList(),
                     totalTokensUsed = totalTokens,
                     estimatedCostUsd = totalCost
                 )
             )
+        }
 
-            // 2. PLANNER AGENT & CODING AGENT & REVIEW AGENT synthesis
-            val plannerModel = roleModels[AgentRole.PLANNER_AGENT] ?: AgentRole.PLANNER_AGENT.defaultModelId
-            updateRoleStatus(AgentRole.PLANNER_AGENT, plannerModel, "RUNNING", "Synthesizing architecture & execution plan")
-            thinking.appendLine("• [Planner Agent] Using model '$plannerModel' to plan and coordinate.")
-
-            val multiAgentPrompt = buildString {
-                appendLine("You are the PiashAgent Multi-Agent Orchestrator coordinating Planner, Coding, Review, and Testing agents.")
-                appendLine("Project Name: ${project.name}")
-                appendLine("Workspace Snapshot:\n${inspectRecord.output}")
-                appendLine("Active Skills: ${activeSkills.filter { it.isEnabled }.joinToString { it.name }}")
-                appendLine()
-                appendLine("If creating or updating a file is appropriate for the user's goal, emit a <tool_call>{\"tool\":\"create_file\",\"args\":{\"path\":\"...\",\"content\":\"...\"}}</tool_call> block.")
-                appendLine("Structure your response with clear sections for:")
-                appendLine("1. **Planner Agent — Execution Plan**")
-                appendLine("2. **Coding Agent — Implementation & Changes**")
-                appendLine("3. **Review & Security Audit**")
-                appendLine()
-                appendLine("User Goal: $goal")
-            }
-
-            val spec = ModelCatalog.findById(plannerModel)
-            val streamAcc = StringBuilder()
+        // One gateway call for a role; returns null when the shared budget is exhausted.
+        suspend fun roleCall(
+            role: AgentRole,
+            systemPrompt: String,
+            userPrompt: String,
+            phase: String
+        ): String? {
+            if (callsUsed >= callBudget) return null
+            callsUsed++
+            val spec = ModelCatalog.findById(modelOf(role))
+            val acc = StringBuilder()
             providerGateway.streamCompletion(
                 modelSpec = spec,
-                systemPrompt = "You are PiashAgent Multi-Agent Coordinator.",
-                userPrompt = multiAgentPrompt,
+                systemPrompt = systemPrompt,
+                userPrompt = userPrompt,
                 timeoutMs = timeoutMs
-            ).collect { chunk ->
-                streamAcc.clear()
-                streamAcc.append(chunk)
-                onUpdate(
-                    AgentStepUpdate(
-                        phaseLabel = "Multi-Agent Pipeline Streaming…",
-                        thinkingLog = thinking.toString(),
-                        streamingText = stripRawToolBlocksForDisplay(chunk),
-                        executedTools = executedTools.toList(),
-                        fileDiffs = fileDiffs.toList(),
-                        totalTokensUsed = totalTokens,
-                        estimatedCostUsd = totalCost
-                    )
+            ).collect { partial ->
+                acc.clear()
+                acc.append(partial)
+                push(phase, stripRawToolBlocksForDisplay(partial))
+            }
+            val text = acc.toString()
+            val inTok = AiProviderGateway.estimateTokens(systemPrompt + userPrompt)
+            val outTok = AiProviderGateway.estimateTokens(text)
+            totalTokens += inTok + outTok
+            totalCost += AiProviderGateway.estimateCostUsd(spec, inTok, outTok)
+            return text
+        }
+
+        try {
+            updateRoleStatus(
+                AgentRole.MAIN_AGENT, modelOf(AgentRole.MAIN_AGENT), "RUNNING",
+                "Coordinating multi-agent pipeline (model-call budget: $callBudget)"
+            )
+            pipelineRoles.forEach { role ->
+                updateRoleStatus(role, modelOf(role), "QUEUED", "Waiting in pipeline")
+            }
+            thinking.appendLine("• [Pipeline] Planner -> Research -> Coding -> Review -> Testing. Model-call budget: $callBudget.")
+
+            // ================= 1. PLANNER =================
+            val plannerRole = AgentRole.PLANNER_AGENT
+            var planText = goal
+            currentCoroutineContext().ensureActive()
+            if (!providerGateway.isModelConfigured(modelOf(plannerRole))) {
+                val reason = notConfiguredReason(plannerRole)
+                updateRoleStatus(plannerRole, modelOf(plannerRole), "SKIPPED", reason, summary = reason)
+                thinking.appendLine("• [Planner Agent] SKIPPED — $reason The goal itself is used as the plan.")
+                report.appendLine("### Planner Agent — SKIPPED")
+                report.appendLine(reason)
+                report.appendLine()
+            } else {
+                val t0 = totalTokens; val c0 = totalCost
+                updateRoleStatus(plannerRole, modelOf(plannerRole), "RUNNING", "Creating the step plan")
+                val res = roleCall(
+                    plannerRole,
+                    systemPrompt = "You are the Planner Agent inside PiashAgent. Produce a concrete, ordered, step-by-step implementation plan for the Coding Agent. You do NOT write code and you do NOT call tools. Keep the plan under 12 steps.",
+                    userPrompt = buildString {
+                        appendLine("Project: ${project.name}")
+                        appendLine("Project instructions: ${project.instructions}")
+                        appendLine("User goal: $goal")
+                        appendLine()
+                        appendLine("Return only the numbered plan.")
+                    },
+                    phase = "Planner Agent creating execution plan…"
                 )
+                if (res == null) {
+                    updateRoleStatus(plannerRole, modelOf(plannerRole), "SKIPPED", "Model-call budget exhausted before planning", summary = "Call budget exhausted")
+                    thinking.appendLine("• [Planner Agent] SKIPPED — call budget exhausted.")
+                } else {
+                    planText = res.ifBlank { goal }
+                    updateRoleStatus(plannerRole, modelOf(plannerRole), "COMPLETED", "Execution plan finalized", summary = deltaSummary(plannerRole, t0, c0))
+                    thinking.appendLine("• [Planner Agent] Plan ready (${totalTokens - t0} tokens).")
+                    report.appendLine("### Planner Agent — Execution Plan")
+                    report.appendLine(stripRawToolBlocksForDisplay(planText).take(3000))
+                    report.appendLine()
+                }
+            }
+            push("Research Agent gathering context…", report.toString())
+
+            // ================= 2. RESEARCH =================
+            val researchRole = AgentRole.RESEARCH_AGENT
+            var researchFindings = ""
+            currentCoroutineContext().ensureActive()
+            if (!providerGateway.isModelConfigured(modelOf(researchRole))) {
+                val reason = notConfiguredReason(researchRole)
+                updateRoleStatus(researchRole, modelOf(researchRole), "SKIPPED", reason, summary = reason)
+                thinking.appendLine("• [Research Agent] SKIPPED — $reason")
+                report.appendLine("### Research Agent — SKIPPED")
+                report.appendLine(reason)
+                report.appendLine()
+            } else {
+                val t0 = totalTokens; val c0 = totalCost
+                updateRoleStatus(researchRole, modelOf(researchRole), "RUNNING", "Gathering workspace & web context (read-only tools)")
+                val inspectRecord = toolRegistry.executeTool(
+                    toolName = "project_inspect",
+                    argumentsJson = "{}",
+                    projectId = project.id,
+                    projectRoot = projectRoot,
+                    agentRole = researchRole
+                )
+                executedTools.add(inspectRecord)
+                var working = buildString {
+                    appendLine("User goal: $goal")
+                    appendLine()
+                    appendLine("Execution plan:")
+                    appendLine(planText.take(3000))
+                    appendLine()
+                    appendLine("Workspace Inspection:")
+                    appendLine(inspectRecord.output.take(2500))
+                    appendLine()
+                    appendLine("Gather any additional context you need with READ-ONLY tools only (read_file, list_directory, search_files, search_code, find_references, code_analysis, syntax_diagnostics, project_inspect, dependency_inspect, git_status, git_diff, git_log, web_search, fetch_webpage, docs_lookup, saf_workspace_info). Then finish with a concise findings brief for the Coding Agent: relevant files, key facts, risks, and source URLs.")
+                }
+                var brief: String? = null
+                var rounds = 0
+                while (rounds < 2) {
+                    currentCoroutineContext().ensureActive()
+                    val res = roleCall(
+                        researchRole,
+                        systemPrompt = buildSystemPrompt(project, workspaceFilesLite(projectRoot), activeSkills, emptyList(), emptyList()),
+                        userPrompt = working,
+                        phase = "Research Agent gathering context…"
+                    ) ?: break
+                    rounds++
+                    val calls = extractToolCalls(res)
+                    val allowed = calls.filter { it.first.lowercase() in RESEARCH_READ_ONLY_TOOLS }
+                    val rejected = calls.map { it.first }.filter { it.lowercase() !in RESEARCH_READ_ONLY_TOOLS }
+                    if (rejected.isNotEmpty()) {
+                        thinking.appendLine("• [Research Agent] Ignored non-read-only tool request(s): ${rejected.joinToString(", ")}")
+                    }
+                    if (allowed.isEmpty()) {
+                        brief = res
+                        break
+                    }
+                    val results = StringBuilder()
+                    for ((toolName, argsJson) in allowed.take(4)) {
+                        val rec = checkPermissionAndExecuteTool(
+                            toolName = toolName,
+                            argsJson = argsJson,
+                            project = project,
+                            projectRoot = projectRoot,
+                            agentRole = researchRole,
+                            toolPolicies = toolPolicies,
+                            onWaitingPermission = { push("Research Agent awaiting permission for '$toolName'…", report.toString()) }
+                        )
+                        executedTools.add(rec)
+                        thinking.appendLine("• [Research -> $toolName] ${rec.status} (${rec.durationMs}ms)")
+                        results.appendLine("Tool `${rec.toolName}` status=${rec.status}:")
+                        results.appendLine(rec.output.take(1200))
+                        results.appendLine()
+                    }
+                    working = buildString {
+                        appendLine("User goal: $goal")
+                        appendLine()
+                        appendLine("Research tool results:")
+                        appendLine(results.toString().take(5000))
+                        appendLine("Now write the final findings brief for the Coding Agent (no more tool calls).")
+                    }
+                }
+                researchFindings = stripRawToolBlocksForDisplay(
+                    brief ?: "Research rounds completed; see the executed tool cards for the gathered context."
+                )
+                updateRoleStatus(researchRole, modelOf(researchRole), "COMPLETED", "Findings brief ready", summary = deltaSummary(researchRole, t0, c0))
+                thinking.appendLine("• [Research Agent] Brief ready (${totalTokens - t0} tokens).")
+                report.appendLine("### Research Agent — Findings")
+                report.appendLine(researchFindings.take(3000))
+                report.appendLine()
+            }
+            push("Coding Agent implementing changes…", report.toString())
+
+            // ================= 3. CODING (mandatory) =================
+            val codingRole = AgentRole.CODING_AGENT
+            currentCoroutineContext().ensureActive()
+            if (!providerGateway.isModelConfigured(modelOf(codingRole))) {
+                val reason = "Coding Agent cannot run: ${notConfiguredReason(codingRole)} " +
+                    "The pipeline stops here — the plan/research output above is preserved, but no code was changed."
+                updateRoleStatus(codingRole, modelOf(codingRole), "ERROR", reason, summary = reason)
+                updateRoleStatus(AgentRole.REVIEW_AGENT, modelOf(AgentRole.REVIEW_AGENT), "SKIPPED", "Pipeline stopped: Coding Agent not configured")
+                updateRoleStatus(AgentRole.TESTING_AGENT, modelOf(AgentRole.TESTING_AGENT), "SKIPPED", "Pipeline stopped: Coding Agent not configured")
+                updateRoleStatus(AgentRole.MAIN_AGENT, modelOf(AgentRole.MAIN_AGENT), "ERROR", "Stopped: Coding Agent not configured")
+                thinking.appendLine("• [Coding Agent] STOPPED — $reason")
+                report.appendLine("### Coding Agent — STOPPED")
+                report.appendLine(reason)
+                val stopped = AgentStepUpdate(
+                    phaseLabel = "Pipeline stopped — Coding Agent not configured",
+                    thinkingLog = thinking.toString().trim(),
+                    streamingText = report.toString().trim(),
+                    executedTools = executedTools.toList(),
+                    fileDiffs = fileDiffs.toList(),
+                    totalTokensUsed = totalTokens,
+                    estimatedCostUsd = totalCost
+                )
+                onUpdate(stopped)
+                return stopped
             }
 
-            val fullOutput = streamAcc.toString()
-            val inTok = AiProviderGateway.estimateTokens(multiAgentPrompt)
-            val outTok = AiProviderGateway.estimateTokens(fullOutput)
-            totalTokens += (inTok + outTok)
-            totalCost += AiProviderGateway.estimateCostUsd(spec, inTok, outTok)
-            updateRoleStatus(AgentRole.PLANNER_AGENT, plannerModel, "COMPLETED", "Execution plan finalized")
-
-            // 3. CODING AGENT: Execute any file tools with file-lock protection
-            val codingModel = roleModels[AgentRole.CODING_AGENT] ?: AgentRole.CODING_AGENT.defaultModelId
-            val toolCalls = extractToolCalls(fullOutput)
-            if (toolCalls.isNotEmpty()) {
-                updateRoleStatus(AgentRole.CODING_AGENT, codingModel, "RUNNING", "Applying code changes with file lock protection")
-                for ((toolName, argsJson) in toolCalls) {
+            updateRoleStatus(codingRole, modelOf(codingRole), "RUNNING", "Implementing the plan")
+            val codingT0 = totalTokens; val codingC0 = totalCost
+            val codingSystem = buildSystemPrompt(project, workspaceFilesLite(projectRoot), activeSkills, emptyList(), emptyList())
+            var codingWorking = buildString {
+                appendLine("User goal: $goal")
+                appendLine()
+                appendLine("Execution plan from the Planner Agent:")
+                appendLine(planText.take(3000))
+                if (researchFindings.isNotBlank()) {
+                    appendLine()
+                    appendLine("Research findings:")
+                    appendLine(researchFindings.take(3000))
+                }
+                appendLine()
+                appendLine("Implement the plan now using <tool_call> blocks. When everything is done, reply with a plain summary and NO tool calls.")
+            }
+            var codingIterations = 0
+            var changesMade = 0
+            var codingSummary = ""
+            while (true) {
+                currentCoroutineContext().ensureActive()
+                if (callsUsed >= callBudget) {
+                    thinking.appendLine("• [Coding Agent] Stopping — model-call budget exhausted.")
+                    break
+                }
+                if (codingIterations > 0 && changesMade > 0 && (callBudget - callsUsed - 1) <= 2) {
+                    thinking.appendLine("• [Coding Agent] Stopping — reserving the remaining call budget for Review & Testing.")
+                    break
+                }
+                val res = roleCall(codingRole, codingSystem, codingWorking, "Coding Agent implementing changes…") ?: break
+                codingIterations++
+                val calls = extractToolCalls(res)
+                if (calls.isEmpty()) {
+                    codingSummary = stripRawToolBlocksForDisplay(res)
+                    break
+                }
+                val results = StringBuilder()
+                for ((toolName, argsJson) in calls) {
                     val path = runCatching { JSONObject(argsJson).optString("path") }.getOrDefault("")
-                    if (path.isNotBlank() && !acquireFileLock(path, AgentRole.CODING_AGENT)) {
+                    if (path.isNotBlank() && !acquireFileLock(path, codingRole)) {
                         thinking.appendLine("• [Conflict Guard] Skipped concurrent edit on locked file '$path'")
+                        results.appendLine("Tool `$toolName`: SKIPPED — file '$path' is locked by another agent.")
                         continue
                     }
                     val rec = checkPermissionAndExecuteTool(
@@ -400,55 +595,194 @@ class AgentOrchestrator(
                         argsJson = argsJson,
                         project = project,
                         projectRoot = projectRoot,
-                        agentRole = AgentRole.CODING_AGENT,
+                        agentRole = codingRole,
                         toolPolicies = toolPolicies,
-                        onWaitingPermission = {}
+                        onWaitingPermission = { push("Coding Agent awaiting permission for '$toolName'…", report.toString()) }
                     )
                     executedTools.add(rec)
                     rec.fileDiff?.let { fileDiffs.add(it) }
+                    if (rec.status == "COMPLETED") changesMade++
+                    thinking.appendLine("• [Coding -> $toolName] ${rec.status} (${rec.durationMs}ms)")
+                    results.appendLine("Tool `${rec.toolName}` status=${rec.status}:")
+                    results.appendLine(rec.output.take(1500))
+                    results.appendLine()
+                    push("Coding Agent executed $toolName…", report.toString())
                 }
-                releaseAgentLocks(AgentRole.CODING_AGENT)
-                updateRoleStatus(AgentRole.CODING_AGENT, codingModel, "COMPLETED", "Applied ${toolCalls.size} tool action(s)")
-            } else {
-                updateRoleStatus(AgentRole.CODING_AGENT, codingModel, "COMPLETED", "Code synthesis completed")
+                codingWorking = buildString {
+                    appendLine("User goal: $goal")
+                    appendLine()
+                    appendLine("Tool results from your last actions:")
+                    appendLine(results.toString().take(5000))
+                    appendLine("Continue implementing the plan with more <tool_call> blocks, or finish with a plain summary and NO tool calls.")
+                }
+            }
+            releaseAgentLocks(codingRole)
+            updateRoleStatus(
+                codingRole, modelOf(codingRole), "COMPLETED",
+                "Finished: $changesMade tool action(s) applied in $codingIterations model round(s)",
+                summary = deltaSummary(codingRole, codingT0, codingC0)
+            )
+            thinking.appendLine("• [Coding Agent] Done — $changesMade change(s), ${totalTokens - codingT0} tokens.")
+            report.appendLine("### Coding Agent — Summary")
+            report.appendLine(codingSummary.ifBlank { "Applied $changesMade tool action(s). See the executed tool cards and diffs for details." })
+            report.appendLine()
+            push("Review Agent auditing changes…", report.toString())
+
+            // Shared change description for Review & Testing.
+            val changeSummary = buildString {
+                appendLine("Goal: $goal")
+                appendLine("Plan: ${planText.take(1200)}")
+                appendLine("Coding summary: ${codingSummary.ifBlank { "$changesMade tool action(s) applied" }}")
+                if (fileDiffs.isNotEmpty()) {
+                    appendLine()
+                    appendLine("File changes (unified diffs):")
+                    var remainingChars = 6000
+                    for (d in fileDiffs) {
+                        if (remainingChars <= 0) break
+                        val slice = d.unifiedDiff.take(remainingChars)
+                        appendLine("--- ${d.relativePath} (+${d.additions}/-${d.deletions}) ---")
+                        appendLine(slice)
+                        remainingChars -= slice.length
+                    }
+                } else {
+                    appendLine("No file diffs were produced.")
+                }
             }
 
-            // 4. REVIEW AGENT & 5. TESTING AGENT: Run syntax diagnostics & verification
-            val reviewModel = roleModels[AgentRole.REVIEW_AGENT] ?: AgentRole.REVIEW_AGENT.defaultModelId
-            val testingModel = roleModels[AgentRole.TESTING_AGENT] ?: AgentRole.TESTING_AGENT.defaultModelId
-            updateRoleStatus(AgentRole.REVIEW_AGENT, reviewModel, "RUNNING", "Auditing workspace diffs")
-            updateRoleStatus(AgentRole.TESTING_AGENT, testingModel, "RUNNING", "Running syntax & verification checks")
+            // ================= 4. REVIEW =================
+            val reviewRole = AgentRole.REVIEW_AGENT
+            currentCoroutineContext().ensureActive()
+            if (!providerGateway.isModelConfigured(modelOf(reviewRole))) {
+                val reason = notConfiguredReason(reviewRole)
+                updateRoleStatus(reviewRole, modelOf(reviewRole), "SKIPPED", reason, summary = reason)
+                thinking.appendLine("• [Review Agent] SKIPPED — $reason")
+                report.appendLine("### Review Agent — SKIPPED")
+                report.appendLine(reason)
+                report.appendLine()
+            } else {
+                val t0 = totalTokens; val c0 = totalCost
+                updateRoleStatus(reviewRole, modelOf(reviewRole), "RUNNING", "Reviewing changes & diffs")
+                val res = roleCall(
+                    reviewRole,
+                    systemPrompt = "You are the Review Agent inside PiashAgent — a strict code reviewer. Audit the changes for correctness bugs, security issues (hardcoded secrets, path traversal, unsafe input handling), and style problems. List findings by severity (Critical / Warning / Nit). If the changes are sound, say so explicitly. You do NOT modify files.",
+                    userPrompt = changeSummary,
+                    phase = "Review Agent auditing changes…"
+                )
+                if (res == null) {
+                    updateRoleStatus(reviewRole, modelOf(reviewRole), "SKIPPED", "Model-call budget exhausted before review", summary = "Call budget exhausted")
+                    thinking.appendLine("• [Review Agent] SKIPPED — call budget exhausted.")
+                    report.appendLine("### Review Agent — SKIPPED (call budget exhausted)")
+                    report.appendLine()
+                } else {
+                    updateRoleStatus(reviewRole, modelOf(reviewRole), "COMPLETED", "Review finished", summary = deltaSummary(reviewRole, t0, c0))
+                    thinking.appendLine("• [Review Agent] Review finished (${totalTokens - t0} tokens).")
+                    report.appendLine("### Review Agent — Critique")
+                    report.appendLine(stripRawToolBlocksForDisplay(res).take(3500))
+                    report.appendLine()
+                }
+            }
+            push("Testing Agent running verification…", report.toString())
 
+            // ================= 5. TESTING =================
+            val testingRole = AgentRole.TESTING_AGENT
+            currentCoroutineContext().ensureActive()
+            val testingT0 = totalTokens; val testingC0 = totalCost
+            updateRoleStatus(testingRole, modelOf(testingRole), "RUNNING", "Running local verification checks")
             val diagRecord = toolRegistry.executeTool(
                 toolName = "syntax_diagnostics",
                 argumentsJson = "{}",
                 projectId = project.id,
                 projectRoot = projectRoot,
-                agentRole = AgentRole.TESTING_AGENT
+                agentRole = testingRole
             )
             executedTools.add(diagRecord)
-            thinking.appendLine("• [Testing Agent] ${diagRecord.output.lines().firstOrNull().orEmpty()}")
+            thinking.appendLine("• [Testing Agent] Local checks: ${diagRecord.output.lines().firstOrNull().orEmpty()}")
+            if (!providerGateway.isModelConfigured(modelOf(testingRole))) {
+                val reason = notConfiguredReason(testingRole)
+                updateRoleStatus(testingRole, modelOf(testingRole), "SKIPPED", "$reason Local check results are shown raw.", summary = reason)
+                thinking.appendLine("• [Testing Agent] Interpretation SKIPPED — $reason")
+                report.appendLine("### Testing Agent — Local Checks (interpretation SKIPPED)")
+                report.appendLine(reason)
+                report.appendLine("```")
+                report.appendLine(diagRecord.output.take(2000))
+                report.appendLine("```")
+                report.appendLine()
+            } else {
+                val res = roleCall(
+                    testingRole,
+                    systemPrompt = "You are the Testing Agent inside PiashAgent. You are given the output of the project's local verification checks (syntax diagnostics) and a summary of what changed. Interpret the results and end with exactly one verdict line: 'VERDICT: PASS', 'VERDICT: PASS WITH WARNINGS', or 'VERDICT: FAIL', followed by a one-line justification. Base the verdict ONLY on the evidence provided.",
+                    userPrompt = buildString {
+                        appendLine("Local check output (syntax_diagnostics):")
+                        appendLine(diagRecord.output.take(3000))
+                        appendLine()
+                        appendLine("Change summary:")
+                        appendLine(changeSummary.take(2500))
+                    },
+                    phase = "Testing Agent interpreting verification results…"
+                )
+                if (res == null) {
+                    updateRoleStatus(testingRole, modelOf(testingRole), "SKIPPED", "Model-call budget exhausted — raw local check results shown", summary = "Call budget exhausted")
+                    thinking.appendLine("• [Testing Agent] Interpretation SKIPPED — call budget exhausted.")
+                    report.appendLine("### Testing Agent — Local Checks (interpretation SKIPPED: call budget)")
+                    report.appendLine("```")
+                    report.appendLine(diagRecord.output.take(2000))
+                    report.appendLine("```")
+                    report.appendLine()
+                } else {
+                    updateRoleStatus(testingRole, modelOf(testingRole), "COMPLETED", "Verification interpreted", summary = deltaSummary(testingRole, testingT0, testingC0))
+                    thinking.appendLine("• [Testing Agent] Verdict interpreted (${totalTokens - testingT0} tokens).")
+                    report.appendLine("### Testing Agent — Verdict")
+                    report.appendLine(stripRawToolBlocksForDisplay(res).take(3000))
+                    report.appendLine()
+                    report.appendLine("Local check output:")
+                    report.appendLine("```")
+                    report.appendLine(diagRecord.output.take(2000))
+                    report.appendLine("```")
+                    report.appendLine()
+                }
+            }
 
-            updateRoleStatus(AgentRole.REVIEW_AGENT, reviewModel, "COMPLETED", "Diff & security audit passed")
-            updateRoleStatus(AgentRole.TESTING_AGENT, testingModel, "COMPLETED", "Syntax verification complete")
-
-            report.append(stripRawToolBlocksForDisplay(fullOutput))
-            report.appendLine("\n\n---\n### Testing Agent Verification")
-            report.appendLine("```\n${diagRecord.output}\n```")
-
-            return AgentStepUpdate(
+            updateRoleStatus(
+                AgentRole.MAIN_AGENT, modelOf(AgentRole.MAIN_AGENT), "COMPLETED",
+                "Pipeline complete ($callsUsed/$callBudget model calls, $totalTokens tokens)"
+            )
+            thinking.appendLine("• [Pipeline] Complete — $callsUsed model call(s), $totalTokens tokens, ${String.format(Locale.US, "$%.4f", totalCost)}.")
+            val finished = AgentStepUpdate(
                 phaseLabel = "Multi-Agent Workflow Complete",
                 thinkingLog = thinking.toString().trim(),
-                streamingText = report.toString(),
+                streamingText = report.toString().trim(),
                 executedTools = executedTools.toList(),
                 fileDiffs = fileDiffs.toList(),
                 totalTokensUsed = totalTokens,
                 estimatedCostUsd = totalCost
             )
+            onUpdate(finished)
+            return finished
+        } catch (e: CancellationException) {
+            pipelineRoles.forEach { role ->
+                val state = _agentStatuses.value[role]?.state
+                if (state == "RUNNING" || state == "QUEUED") {
+                    updateRoleStatus(role, modelOf(role), "IDLE", "Cancelled by user")
+                }
+            }
+            updateRoleStatus(AgentRole.MAIN_AGENT, modelOf(AgentRole.MAIN_AGENT), "IDLE", "Cancelled by user")
+            throw e
+        } catch (e: Exception) {
+            updateRoleStatus(AgentRole.MAIN_AGENT, modelOf(AgentRole.MAIN_AGENT), "ERROR", e.localizedMessage ?: "Pipeline failed")
+            throw e
         } finally {
             AgentRole.entries.forEach { releaseAgentLocks(it) }
         }
     }
+
+    /** Bounded workspace file listing for pipeline role prompts (excludes VCS internals). */
+    private fun workspaceFilesLite(projectRoot: File): List<String> =
+        projectRoot.walkTopDown()
+            .onEnter { it.name != ".piash_git" && it.name != ".git" }
+            .filter { it.isFile }
+            .map { "${it.relativeTo(projectRoot).path} (${it.length()} B)" }
+            .take(200)
+            .toList()
 
     private suspend fun checkPermissionAndExecuteTool(
         toolName: String,
@@ -613,6 +947,14 @@ class AgentOrchestrator(
     }
 
     companion object {
+        /** Tools the Research role may invoke — strictly read-only. */
+        private val RESEARCH_READ_ONLY_TOOLS = setOf(
+            "read_file", "list_directory", "search_files", "search_code", "find_references",
+            "code_analysis", "syntax_diagnostics", "project_inspect", "dependency_inspect",
+            "git_status", "git_diff", "git_log",
+            "web_search", "fetch_webpage", "docs_lookup", "saf_workspace_info"
+        )
+
         private val TOOL_CALL_REGEX = Regex("(?s)<tool_call>\\s*(\\{.*?\\})\\s*</tool_call>")
 
         fun extractToolCalls(text: String): List<Pair<String, String>> {

@@ -7,10 +7,6 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.security.MessageDigest
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 data class TaskExecutionResult(
     val command: String,
@@ -22,7 +18,12 @@ data class TaskExecutionResult(
 )
 
 /**
- * Native Android Workspace VCS (Git-compatible Snapshot Engine) & Isolated Task Runner.
+ * Native Android Workspace Engine & Isolated Task Runner.
+ *
+ * Version control is REAL Git, delegated to [GitService] (JGit) operating on
+ * the project's actual `.git` directory. The retired `.piash_git` snapshot
+ * store is no longer read or written by any code path; existing snapshot
+ * data on disk is left untouched.
  *
  * Strictly adheres to non-negotiable Android requirements:
  * - Zero Termux, Zero Proot, Zero Chroot, Zero Root.
@@ -83,218 +84,65 @@ class NativeWorkspaceEngine {
         )
     }
 
-    // =========================================================================
-    // NATIVE ANDROID GIT / VCS ENGINE (.piash_git inside project root)
-    // =========================================================================
+    // ==========================================================================
+    // REAL GIT — delegated to JGit (GitService) against the project's .git
+    // --------------------------------------------------------------------------
+    // This engine used to run a home-grown snapshot store in `.piash_git/`.
+    // That store is RETIRED: no code path reads or writes it anymore. Existing
+    // `.piash_git` folders on disk are deliberately left untouched.
+    // ==========================================================================
 
-    private fun vcsDir(projectRoot: File): File =
-        File(projectRoot, ".piash_git").apply { mkdirs() }
+    private val gitService = GitService()
 
-    fun initVcsIfNeeded(projectRoot: File) {
-        val dir = vcsDir(projectRoot)
-        val headFile = File(dir, "HEAD")
-        if (!headFile.exists()) {
-            headFile.writeText("main")
-        }
-        val branchesFile = File(dir, "branches.json")
-        if (!branchesFile.exists()) {
-            branchesFile.writeText(JSONArray().put("main").toString())
-        }
-        val commitsFile = File(dir, "commits.json")
-        if (!commitsFile.exists()) {
-            commitsFile.writeText(JSONArray().toString())
-        }
-        val snapshotFile = File(dir, "head_snapshot.json")
-        if (!snapshotFile.exists()) {
-            snapshotFile.writeText(JSONObject().toString())
-        }
-    }
+    /**
+     * Author/committer identity for commits, and (if set) the HTTPS token for
+     * push/pull. Wired by the ViewModel from Settings + SecureKeyVault so this
+     * engine stays free of Android dependencies.
+     */
+    var gitIdentityProvider: () -> GitIdentity = { GitIdentity.DEFAULT }
+    var gitTokenProvider: () -> String = { "" }
 
-    fun getCurrentBranch(projectRoot: File): String {
-        initVcsIfNeeded(projectRoot)
-        return File(vcsDir(projectRoot), "HEAD").readText().trim().ifEmpty { "main" }
-    }
+    /** True when [projectRoot] is a real Git repository (has a `.git` directory). */
+    fun isGitRepository(projectRoot: File): Boolean =
+        gitService.isGitRepository(projectRoot)
 
-    fun listBranches(projectRoot: File): List<String> {
-        initVcsIfNeeded(projectRoot)
-        val arr = runCatching { JSONArray(File(vcsDir(projectRoot), "branches.json").readText()) }.getOrDefault(JSONArray())
-        return (0 until arr.length()).map { arr.getString(it) }
-    }
+    /** Initialize a real Git repository (initial branch `main`) in [projectRoot]. */
+    fun gitInit(projectRoot: File): String =
+        gitService.gitInit(projectRoot)
 
-    fun createOrSwitchBranch(projectRoot: File, branchName: String): String {
-        initVcsIfNeeded(projectRoot)
-        val sanitized = branchName.trim().replace(Regex("[^a-zA-Z0-9._/-]"), "-")
-        require(sanitized.isNotBlank()) { "Branch name cannot be empty." }
-        val dir = vcsDir(projectRoot)
-        val branches = listBranches(projectRoot).toMutableSet()
-        branches.add(sanitized)
-        File(dir, "branches.json").writeText(JSONArray(branches.toList()).toString())
-        File(dir, "HEAD").writeText(sanitized)
-        return "Switched to branch '$sanitized' (total branches: ${branches.size})"
-    }
+    fun getCurrentBranch(projectRoot: File): String =
+        gitService.currentBranch(projectRoot).ifBlank { "main" }
 
-    fun gitStatus(projectRoot: File): String {
-        initVcsIfNeeded(projectRoot)
-        val branch = getCurrentBranch(projectRoot)
-        val headSnapshot = loadHeadSnapshot(projectRoot)
-        val currentFiles = scanWorkspaceFiles(projectRoot)
+    fun listBranches(projectRoot: File): List<String> =
+        gitService.listBranches(projectRoot)
 
-        val added = mutableListOf<String>()
-        val modified = mutableListOf<String>()
-        val deleted = mutableListOf<String>()
+    fun gitBranchSummary(projectRoot: File): String =
+        gitService.branchSummary(projectRoot)
 
-        for ((relPath, content) in currentFiles) {
-            val prev = headSnapshot[relPath]
-            if (prev == null) {
-                added.add(relPath)
-            } else if (prev != content) {
-                modified.add(relPath)
-            }
-        }
-        for (relPath in headSnapshot.keys) {
-            if (!currentFiles.containsKey(relPath)) {
-                deleted.add(relPath)
-            }
-        }
+    fun createOrSwitchBranch(projectRoot: File, branchName: String): String =
+        gitService.createOrSwitchBranch(projectRoot, branchName)
 
-        return buildString {
-            appendLine("On branch $branch")
-            if (added.isEmpty() && modified.isEmpty() && deleted.isEmpty()) {
-                appendLine("nothing to commit, working tree clean (${currentFiles.size} tracked files)")
-            } else {
-                if (added.isNotEmpty()) {
-                    appendLine("\nUntracked / New files (${added.size}):")
-                    added.forEach { appendLine("  + $it") }
-                }
-                if (modified.isNotEmpty()) {
-                    appendLine("\nModified files (${modified.size}):")
-                    modified.forEach { appendLine("  M $it") }
-                }
-                if (deleted.isNotEmpty()) {
-                    appendLine("\nDeleted files (${deleted.size}):")
-                    deleted.forEach { appendLine("  - $it") }
-                }
-            }
-        }.trimEnd()
-    }
+    fun gitStatus(projectRoot: File): String =
+        gitService.gitStatus(projectRoot)
 
-    fun gitDiff(projectRoot: File, targetPath: String? = null): String {
-        initVcsIfNeeded(projectRoot)
-        val headSnapshot = loadHeadSnapshot(projectRoot)
-        val currentFiles = scanWorkspaceFiles(projectRoot)
-        val allPaths = (headSnapshot.keys + currentFiles.keys).toSortedSet()
+    fun gitDiff(projectRoot: File, targetPath: String? = null): String =
+        gitService.gitDiff(projectRoot, targetPath)
 
-        val sb = StringBuilder()
-        for (path in allPaths) {
-            if (!targetPath.isNullOrBlank() && path != targetPath.removePrefix("/")) continue
-            val oldContent = headSnapshot[path].orEmpty()
-            val newContent = currentFiles[path].orEmpty()
-            if (oldContent != newContent) {
-                val preview = generateUnifiedDiff(path, oldContent, newContent)
-                sb.appendLine(preview.unifiedDiff)
-                sb.appendLine()
-            }
-        }
-        return sb.toString().trim().ifEmpty { "No unstaged or uncommitted differences against HEAD." }
-    }
+    /**
+     * Stage all changes and commit them with the Settings identity
+     * ([gitIdentityProvider]).
+     */
+    fun gitCommit(projectRoot: File, message: String): String =
+        gitService.gitCommit(projectRoot, message, gitIdentityProvider())
 
-    fun gitCommit(projectRoot: File, message: String, author: String = "PiashAgent"): String {
-        initVcsIfNeeded(projectRoot)
-        val currentFiles = scanWorkspaceFiles(projectRoot)
-        val headSnapshot = loadHeadSnapshot(projectRoot)
-        var changedCount = 0
-        val allKeys = (headSnapshot.keys + currentFiles.keys)
-        for (k in allKeys) {
-            if (headSnapshot[k] != currentFiles[k]) changedCount++
-        }
-        if (changedCount == 0 && headSnapshot.isNotEmpty()) {
-            return "Nothing to commit — working tree matches HEAD."
-        }
+    fun gitPush(projectRoot: File): String =
+        gitService.gitPush(projectRoot, gitTokenProvider())
 
-        val dir = vcsDir(projectRoot)
-        val branch = getCurrentBranch(projectRoot)
-        val timestamp = System.currentTimeMillis()
-        val hash = sha1Hex("$branch:$timestamp:$message:${currentFiles.size}").take(8)
+    fun gitPull(projectRoot: File): String =
+        gitService.gitPull(projectRoot, gitTokenProvider())
 
-        // Save new HEAD snapshot
-        val snapJson = JSONObject()
-        currentFiles.forEach { (k, v) -> snapJson.put(k, v) }
-        File(dir, "head_snapshot.json").writeText(snapJson.toString())
-
-        // Append commit log
-        val commitsFile = File(dir, "commits.json")
-        val commitsArr = runCatching { JSONArray(commitsFile.readText()) }.getOrDefault(JSONArray())
-        val commitObj = JSONObject().apply {
-            put("hash", hash)
-            put("branch", branch)
-            put("message", message.ifBlank { "Update workspace files" })
-            put("author", author)
-            put("timestamp", timestamp)
-            put("changedFiles", changedCount)
-        }
-        val newArr = JSONArray()
-        newArr.put(commitObj)
-        for (i in 0 until commitsArr.length()) {
-            newArr.put(commitsArr.getJSONObject(i))
-        }
-        commitsFile.writeText(newArr.toString(2))
-
-        return "[$branch $hash] $message ($changedCount files committed)"
-    }
-
-    fun gitLog(projectRoot: File, limit: Int = 15): String {
-        initVcsIfNeeded(projectRoot)
-        val commitsFile = File(vcsDir(projectRoot), "commits.json")
-        val arr = runCatching { JSONArray(commitsFile.readText()) }.getOrDefault(JSONArray())
-        if (arr.length() == 0) {
-            return "No commits yet on branch '${getCurrentBranch(projectRoot)}'."
-        }
-        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
-        return buildString {
-            val count = minOf(limit, arr.length())
-            for (i in 0 until count) {
-                val c = arr.getJSONObject(i)
-                val dateStr = sdf.format(Date(c.optLong("timestamp")))
-                appendLine("commit ${c.optString("hash")} (${c.optString("branch")})")
-                appendLine("Author: ${c.optString("author")} • $dateStr")
-                appendLine("    ${c.optString("message")} [${c.optInt("changedFiles")} files]")
-                appendLine()
-            }
-        }.trimEnd()
-    }
-
-    private fun loadHeadSnapshot(projectRoot: File): Map<String, String> {
-        val file = File(vcsDir(projectRoot), "head_snapshot.json")
-        if (!file.exists()) return emptyMap()
-        val json = runCatching { JSONObject(file.readText()) }.getOrDefault(JSONObject())
-        val map = mutableMapOf<String, String>()
-        val keys = json.keys()
-        while (keys.hasNext()) {
-            val k = keys.next()
-            map[k] = json.optString(k, "")
-        }
-        return map
-    }
-
-    private fun scanWorkspaceFiles(projectRoot: File): Map<String, String> {
-        if (!projectRoot.exists()) return emptyMap()
-        val result = mutableMapOf<String, String>()
-        projectRoot.walkTopDown()
-            .onEnter { dir -> dir.name != ".piash_git" }
-            .filter { it.isFile && it.length() <= 256_000L }
-            .forEach { file ->
-                val rel = file.relativeTo(projectRoot).path.replace("\\", "/")
-                runCatching {
-                    result[rel] = file.readText()
-                }
-            }
-        return result
-    }
-
-    private fun sha1Hex(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-1").digest(input.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
-    }
+    fun gitLog(projectRoot: File, limit: Int = 15): String =
+        gitService.gitLog(projectRoot, limit)
 
     // =========================================================================
     // ISOLATED NATIVE ANDROID TASK CONSOLE ENGINE
@@ -319,11 +167,14 @@ class NativeWorkspaceEngine {
                         PiashAgent Native Task Console (Android Sandbox Runtime)
                         --------------------------------------------------------
                         Supported native commands (No Termux / No Proot / No Root):
-                          status               - Inspect Git/VCS status in current project
-                          diff [file]          - Generate unified diff against HEAD
-                          log                  - Show project commit history
-                          commit <msg>         - Commit workspace snapshot to native VCS
+                          init                 - Initialize a real Git repository (.git) in this project
+                          status               - Show real Git status in current project
+                          diff [file]          - Show unified diff (staged + working tree)
+                          log                  - Show commit history (with author & date)
+                          commit <msg>         - Stage all changes and commit them (real Git)
                           branch [name]        - List or switch/create project branch
+                          push                 - Push current branch to origin (HTTPS + saved token)
+                          pull                 - Pull origin's current branch (HTTPS + saved token)
                           ls [dir]             - List project files & byte sizes
                           cat <file>           - Display file contents
                           verify               - Run syntax & bracket diagnostics across all project files
@@ -351,8 +202,19 @@ class NativeWorkspaceEngine {
                     }
                     "commit", "git-commit" -> {
                         val msg = cmd.substringAfter(parts[0]).trim().removeSurrounding("\"")
-                            .ifBlank { "Snapshot commit from Task Console" }
+                            .ifBlank { "Commit from Task Console" }
                         Triple(0, gitCommit(projectRoot, msg), "")
+                    }
+                    "init", "git-init" -> Triple(0, gitInit(projectRoot), "")
+                    "push", "git-push" -> try {
+                        Triple(0, gitPush(projectRoot), "")
+                    } catch (e: Exception) {
+                        Triple(1, "", e.message ?: "git push failed")
+                    }
+                    "pull", "git-pull" -> try {
+                        Triple(0, gitPull(projectRoot), "")
+                    } catch (e: Exception) {
+                        Triple(1, "", e.message ?: "git pull failed")
                     }
                     "ls", "dir" -> {
                         val sub = parts.getOrNull(1).orEmpty().removePrefix("/")
@@ -362,7 +224,7 @@ class NativeWorkspaceEngine {
                         } else {
                             val listing = target.walkTopDown()
                                 .maxDepth(3)
-                                .filter { !it.path.contains(".piash_git") && it != projectRoot }
+                                .filter { !it.path.contains(".piash_git") && !it.path.contains("/.git") && it != projectRoot }
                                 .map {
                                     val rel = it.relativeTo(projectRoot).path
                                     if (it.isDirectory) "DIR   $rel/" else "FILE  ${it.length().toString().padStart(7)} B  $rel"
@@ -461,7 +323,7 @@ class NativeWorkspaceEngine {
 
     fun runSyntaxDiagnostics(projectRoot: File): String {
         val files = projectRoot.walkTopDown()
-            .onEnter { it.name != ".piash_git" }
+            .onEnter { it.name != ".piash_git" && it.name != ".git" }
             .filter { it.isFile && it.extension.lowercase() in setOf("kt", "java", "py", "js", "ts", "tsx", "json", "xml", "md") }
             .toList()
 
@@ -514,7 +376,7 @@ class NativeWorkspaceEngine {
 
     fun runCodeAnalysis(projectRoot: File): String {
         val files = projectRoot.walkTopDown()
-            .onEnter { it.name != ".piash_git" }
+            .onEnter { it.name != ".piash_git" && it.name != ".git" }
             .filter { it.isFile }
             .toList()
         if (files.isEmpty()) return "Workspace is empty."
@@ -554,7 +416,7 @@ class NativeWorkspaceEngine {
         val start = System.currentTimeMillis()
         val diag = runSyntaxDiagnostics(projectRoot)
         val files = projectRoot.walkTopDown()
-            .onEnter { it.name != ".piash_git" }
+            .onEnter { it.name != ".piash_git" && it.name != ".git" }
             .filter { it.isFile }
             .toList()
         val testFiles = files.filter { it.name.contains("Test", ignoreCase = true) || it.name.startsWith("test_") }

@@ -319,11 +319,31 @@ fun ProjectWorkspaceScreen(
                                     Text("Commit")
                                 }
                             }
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(onClick = { viewModel.gitInitProject() }) {
+                                    Text("Init Repo")
+                                }
+                                OutlinedButton(onClick = { viewModel.gitPushProject() }) {
+                                    Text("Push")
+                                }
+                                OutlinedButton(onClick = { viewModel.gitPullProject() }) {
+                                    Text("Pull")
+                                }
+                            }
+                            Text(
+                                text = "Push/Pull use the origin HTTPS remote and the token saved in Settings > Git Integration.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
 
                     GitReportCard("Working Tree Status (git status)", gitStatusReport)
-                    GitReportCard("Uncommitted Diff (git diff)", gitDiffReport)
+                    GitReportCard("Diff — Staged & Working Tree (git diff)", gitDiffReport)
                     GitReportCard("Commit History (git log)", gitLogReport)
                 }
             }

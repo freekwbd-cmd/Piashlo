@@ -217,3 +217,158 @@ NOT verified here (only the device build can confirm):
 - **Compilation.** Gradle cannot run in this sandbox (its daemon needs loopback sockets the sandbox blocks), so the chroot build is the real compile test. Changes were kept minimal and idiomatic to protect this.
 - Runtime behavior of the new defaults and error mapping on the phone (first chat with a DeepSeek/OpenAI key, Gemini test-connection message).
 - sdkmanager availability of the exact `platforms;android-36.1` package in the chroot, and AGP 9.1.1's acceptance of the ARM64 aapt2 override — both follow the previously proven pattern, but if the build log shows otherwise, send the log back and the script gets adjusted.
+
+## 6. Phase 2 — the engine phase: real Git, real multi-agent, real web (2026-11-07)
+
+versionCode 3 → 4, versionName "1.2" → "1.3". Items 1–3 of the roadmap.
+
+### Item 1 — REAL Git via JGit (replaces the `.piash_git` snapshot VCS)
+
+- **New `execution/GitService.kt`** — all Git operations run through JGit
+  (`org.eclipse.jgit:org.eclipse.jgit:6.10.0.202406032230-r`, added to
+  `gradle/libs.versions.toml`) against the project's real `.git` directory:
+  `gitInit` (initial branch `main`), `gitStatus` (branch + staged / unstaged /
+  untracked / conflict sections), `gitDiff` (staged = HEAD→index and unstaged =
+  index→worktree as separate labeled sections, optional path filter, 12k-char
+  cap), `gitLog` (hash, author `Name <email>`, date in the author's timezone,
+  full message), branch list/create/checkout (CheckoutConflictException →
+  human message), `gitCommit` (stages everything incl. deletions, honest
+  "Nothing to commit" no-op instead of an empty commit), `gitPush` / `gitPull`.
+- **Push/pull are HTTPS-only** and use `UsernamePasswordCredentialsProvider`
+  with the token the user saves in Settings (see below). Missing remote,
+  non-HTTPS remote, or missing token returns a clear "not configured" tool
+  result — never a fake success; transport/auth failures throw with the token
+  scrubbed from the message. Pull reports merge conflicts with the conflicted
+  file list instead of pretending success.
+- **Snapshot engine retired, data preserved.** `NativeWorkspaceEngine`'s whole
+  `.piash_git` block (`vcsDir`, `initVcsIfNeeded`, JSON snapshots, `sha1Hex`,
+  `loadHeadSnapshot`) is deleted; the engine now delegates to `GitService`.
+  No code path reads or writes `.piash_git` anymore (remaining references are
+  walk-exclusion filters + comments). Existing `.piash_git` folders on disk
+  are NOT deleted. `ViewModel.refreshProjectWorkspace` no longer auto-creates
+  a VCS store — the Git tab reports "Not a Git repository…" until the user
+  inits one. Directory walks everywhere (engine, ToolRegistry, ViewModel,
+  orchestrator, MCP) now also exclude `.git`.
+- **Tools (30 → 33):** git_status/git_diff/git_log stay AUTO_ALLOW with real
+  descriptions; git_branch is now ASK_APPROVAL (create/checkout mutates);
+  git_commit stays ASK_APPROVAL; NEW git_init / git_push / git_pull are
+  ASK_APPROVAL with explicit schema entries in the policy system. The task
+  console gained `init` / `push` / `pull` (and `git` alone = status); its help
+  text no longer says "snapshot". The Project > Git tab gained Init Repo /
+  Push / Pull buttons, and `commitProjectChanges` / `switchOrCreateGitBranch`
+  now surface failures on the error banner instead of crashing the coroutine.
+  `scaffoldProjectTemplate` now does a real `git init` + initial commit and
+  reports Git failure honestly.
+- **Identity & token plumbing:** Settings gains `gitAuthorName` /
+  `gitAuthorEmail` (DataStore, defaults `PiashAgent` / `agent@piash.local`)
+  and a Git HTTPS token field. The token lives ONLY in `SecureKeyVault`
+  (new `saveGitToken`/`getGitToken`, AES-GCM like provider keys), is never
+  logged, and — like all keys — is excluded from Backup exports (BackupManager
+  never reads the vault). The ViewModel wires
+  `workspaceEngine.gitIdentityProvider` / `gitTokenProvider` so the engine
+  stays Android-free. A repo with no configured user.name/email gets the
+  Settings identity written into its local config (needed so pull can create
+  merge commits).
+
+**JGit/Android caveats (explicit choices):**
+- Version pinned to **6.10.0** (not 7.x): 6.10 targets Java 8/11 bytecode;
+  7.x requires Java 17 bytecode features riskier for this AGP/desugar setup.
+  Its POM pulls JavaEWAH + slf4j-api transitively. **slf4j-api ships with NO
+  binding on purpose** — JGit logging falls back to a NOP logger; nothing
+  crashes at class-load. No additional Android-specific JGit modules are
+  needed (JGit core is pure Java; it does not shell out to a `git` binary).
+- JGit touches some `java.nio.file` paths internally; the app's minSdk is 24
+  while `java.nio.file` exists from API 26. On the user's Android 13 device
+  this is a non-issue; on an API 24/25 device a Git call could hit
+  NoClassDefFoundError. Recorded here knowingly; not guarded.
+- **VERIFIED on JVM:** `GitService.kt` was compiled here against the real
+  JGit 6.10.0 jar (kotlinc + JDK 17) and exercised end-to-end — init, status
+  sections, commit with identity, staged + unstaged diff, path-filtered diff,
+  log with author/date, branch create/switch, clean-tree no-op, and the
+  honest push/pull "not configured" results all pass. Three real API bugs
+  were caught and fixed by this test (DirCacheIterator package/ctor,
+  CheckoutConflictException.conflictingPaths, and DiffCommand.setOutputStream
+  being required for worktree diffs). **Push/pull against a real remote
+  remain UNVERIFIED** — the first real test is the user's own GitHub repo
+  with their PAT: JGit's smart-HTTP + token-as-username form is standard,
+  but if GitHub answers 401, the fallback is token-as-password
+  (`UsernamePasswordCredentialsProvider("", token)`); send the error back
+  and it gets flipped.
+
+### Item 2 — REAL multi-agent orchestration
+
+`AgentOrchestrator.runMultiAgentOrchestration` was rewritten (the old version
+made ONE synthesis call and faked Review/Testing with local checks). Now, in
+pipeline order **Planner → Research → Coding → Review → Testing**, each role
+makes its **own** `AiProviderGateway.streamCompletion` call with that role's
+Settings-configured model and a role-specific system prompt:
+
+- **Planner** — plan only, no tools; output feeds Research and Coding.
+- **Research** — bounded loop (≤2 model calls, ≤4 tools per call) restricted
+  to a READ-ONLY tool allowlist (file reads/search, code analysis,
+  git status/diff/log, web_search, fetch_webpage, docs_lookup, …) executed
+  through the existing permission gate; non-read-only requests are ignored
+  and logged. Produces a findings brief for Coding.
+- **Coding** — bounded tool loop over the full engine with existing
+  permission gates + file-lock conflict manager; its context is
+  goal + plan + research brief; reserves budget for Review/Testing once it
+  has made changes.
+- **Review** — own call over goal + plan + coding summary + the actual
+  unified diffs (capped), returns a severity-listed critique.
+- **Testing** — runs the real local `syntax_diagnostics` first, then its own
+  call interprets the output and must end with `VERDICT: PASS / PASS WITH
+  WARNINGS / FAIL`. Local results are shown raw whenever interpretation is
+  skipped.
+
+Guardrails: the Settings **max-iterations value is the TOTAL model-call
+budget** across all roles (new `maxIterations` parameter; the ViewModel now
+passes it); `ensureActive()` checkpoints between roles so Stop halts the
+pipeline; a role whose provider is not configured (new
+`AiProviderGateway.isModelConfigured`) is marked **SKIPPED** with the reason
+on the dashboard and the pipeline continues where safe — except **Coding,
+which is mandatory**: unconfigured Coding stops the pipeline with a clear
+message, preserving Planner/Research output. Dashboard states are real:
+QUEUED → RUNNING → COMPLETED / ERROR / SKIPPED (Agents screen badge colors
+extended; subtitle corrected to the real order), and COMPLETED summaries
+carry `model • tokens • $cost` per role from gateway token/cost estimates.
+Single-agent mode (`executeAgentLoop`) is untouched except its workspace
+walk also excludes `.git`.
+
+### Item 3 — Real web search + docs (canned content deleted)
+
+- **`web_search`** — Wikipedia-summary hack replaced. Priority: **Tavily**
+  key → **Brave Search** key → **keyless DuckDuckGo** HTML endpoint
+  (`html.duckduckgo.com/html/`, browser User-Agent, redirect-wrapper `uddg=`
+  URLs decoded). Optional Tavily/Brave keys are new Settings fields stored in
+  `SecureKeyVault` (`saveSearchApiKey`/`getSearchApiKey`). Every result is
+  returned as title + **source URL** + snippet with the provider labeled.
+  DuckDuckGo bot-check/rate-limit (HTTP error or zero parseable results)
+  throws an honest failure advising a free Tavily/Brave key — never disguised
+  as results.
+- **`fetch_webpage`** — verified real (OkHttp GET + script/style strip +
+  tag strip); upgraded with `<title>` extraction, HTML-entity decoding, and
+  a 3,500-char cap.
+- **`docs_lookup`** — the canned static text is **deleted**. It now searches
+  restricted to official docs domains (`developer.android.com`,
+  `kotlinlang.org`, `docs.oracle.com`, `developer.mozilla.org` — via API
+  `include_domains` / `site:` clauses + client-side host filtering), fetches
+  the top pages, and returns real excerpts **with source URLs** (bounded
+  ~4,500 chars total). Any failure returns the failure text — there is no
+  bundled documentation content left to fall back to.
+
+### Verification status for Phase 2
+
+- **GitService: compiled and behavior-tested on JVM** against the real
+  JGit 6.10.0 artifacts (see Item 1) — the highest-risk new code is proven.
+- Everything else: static audit only (imports, exhaustive `when`s, brace
+  balance, cancellation checkpoints, JGit handle discipline — every
+  Git/Repository/ObjectReader is closed via `use`/finally; file locks are
+  released in `finally`). **Gradle still cannot run in this sandbox**, so
+  the full app compile happens in the user's NetHunter chroot build, as
+  before. Robolectric unit test for the Git flow was rewritten to the real
+  API (`gitInit`-first) but likewise runs only in the chroot build.
+- **UNVERIFIED until device + real usage:** push/pull against a real GitHub
+  HTTPS remote with the user's PAT; DuckDuckGo keyless behavior from the
+  phone's IP (datacenter/residential IPs get bot-checked more often — the
+  failure path is honest either way); Tavily/Brave with real keys; a full
+  five-role pipeline run with mixed configured/unconfigured providers.
