@@ -220,7 +220,7 @@ fun MultiAgentAndToolsScreen(
                                         expanded = showRoleModelMenu,
                                         onDismissRequest = { showRoleModelMenu = false }
                                     ) {
-                                        ModelCatalog.models.forEach { m ->
+                                        ModelCatalog.allModels().forEach { m ->
                                             DropdownMenuItem(
                                                 text = { Text("${m.displayName} (${m.id})") },
                                                 onClick = {

@@ -252,7 +252,7 @@ fun ChatWorkspaceScreen(
                                 expanded = showModelMenu,
                                 onDismissRequest = { showModelMenu = false }
                             ) {
-                                ModelCatalog.models.forEach { spec ->
+                                ModelCatalog.allModels().forEach { spec ->
                                     DropdownMenuItem(
                                         text = {
                                             Column {

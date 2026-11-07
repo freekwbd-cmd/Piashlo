@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.piash.agent.domain.model.AgentRole
 import com.piash.agent.domain.model.PermissionPolicy
+import com.piash.agent.domain.model.ProviderType
 import com.piash.agent.ui.theme.AccentPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -26,6 +27,13 @@ data class AgentSettingsState(
     val sessionCostLimitUsd: Double = 5.0,
     val autoCompactContext: Boolean = true,
     val agentModels: Map<AgentRole, String> = AgentRole.entries.associateWith { it.defaultModelId },
+    /**
+     * Model ids fetched from a provider's /models endpoint or typed in
+     * manually in Settings, per provider. Aggregator endpoints serve ids no
+     * static catalog can know; these lists are the persisted source of truth
+     * and are re-registered into ModelCatalog by the ViewModel.
+     */
+    val providerCustomModels: Map<ProviderType, List<String>> = emptyMap(),
     val toolPolicies: Map<String, PermissionPolicy> = emptyMap(),
     /** Author/committer identity for real Git commits (Settings-editable). */
     val gitAuthorName: String = "PiashAgent",
@@ -56,6 +64,14 @@ class UserPreferencesStore(private val context: Context) {
             prefs[stringPreferencesKey("role_model_${role.name}")] ?: role.defaultModelId
         }
 
+        val customModels = ProviderType.entries.associateWith { provider ->
+            prefs[stringPreferencesKey("custom_models_${provider.name}")]
+                ?.split('\n')
+                ?.map { it.trim() }
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+        }.filterValues { it.isNotEmpty() }
+
         val policies = mutableMapOf<String, PermissionPolicy>()
         prefs.asMap().forEach { (k, v) ->
             if (k.name.startsWith("policy_") && v is String) {
@@ -78,6 +94,7 @@ class UserPreferencesStore(private val context: Context) {
             sessionCostLimitUsd = prefs[Keys.COST_LIMIT_USD] ?: 5.0,
             autoCompactContext = prefs[Keys.AUTO_COMPACT] ?: true,
             agentModels = roleMap,
+            providerCustomModels = customModels,
             toolPolicies = policies,
             gitAuthorName = prefs[Keys.GIT_AUTHOR_NAME] ?: "PiashAgent",
             gitAuthorEmail = prefs[Keys.GIT_AUTHOR_EMAIL] ?: "agent@piash.local"
@@ -101,6 +118,26 @@ class UserPreferencesStore(private val context: Context) {
     suspend fun setAgentRoleModel(role: AgentRole, modelId: String) {
         context.dataStore.edit { prefs ->
             prefs[stringPreferencesKey("role_model_${role.name}")] = modelId
+        }
+    }
+
+    /**
+     * Persists the fetched / manually entered model ids for [provider]
+     * (newline-joined in one preference). Ids are trimmed, de-duplicated and
+     * capped; an empty result removes the key entirely.
+     */
+    suspend fun setProviderCustomModels(provider: ProviderType, modelIds: List<String>) {
+        context.dataStore.edit { prefs ->
+            val key = stringPreferencesKey("custom_models_${provider.name}")
+            val cleaned = modelIds.map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(300)
+            if (cleaned.isEmpty()) {
+                prefs.remove(key)
+            } else {
+                prefs[key] = cleaned.joinToString("\n")
+            }
         }
     }
 

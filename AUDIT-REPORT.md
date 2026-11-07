@@ -372,3 +372,70 @@ walk also excludes `.git`.
   phone's IP (datacenter/residential IPs get bot-checked more often — the
   failure path is honest either way); Tavily/Brave with real keys; a full
   five-role pipeline run with mixed configured/unconfigured providers.
+
+## 7. Phase 2.1 hotfix — real model selection for OpenAI-compatible endpoints (2026-11-08)
+
+versionCode 4 → 5, versionName "1.3" → "1.3.1".
+
+**Bug (user-reported, with screenshot):** with the OpenAI-Compatible Endpoint
+provider configured for `https://api.apinex.bond/v1`, Test Connection failed
+with HTTP 404 *"Model 'meta-llama/Llama-3.3-70B-Instruct-Turbo' not found"*.
+Root cause: `testProviderConnection` ignored the user's selection and always
+probed with the FIRST catalog model of the provider — a Together preset the
+user's aggregator endpoint does not serve. And the user had no way out:
+model lists came only from the static catalog (nothing was ever fetched
+from the endpoint) and no UI anywhere let him type a model id.
+
+**Fix — the endpoint is now the source of truth for its own model ids:**
+
+- **`providers/AiProviderGateway.kt`**
+  - New `fetchProviderModels(provider)`: `GET {baseUrl}/models` with the
+    saved key (Bearer; `x-api-key` + `anthropic-version` for Anthropic;
+    Ollama uses `GET {baseUrl}/tags` with no key). Parses the OpenAI-style
+    `{"data":[{"id": ...}]}` shape tolerantly (top-level `models` array,
+    string entries, `name`-instead-of-`id` entries; malformed JSON and
+    missing fields never crash the parser). Failures are honest: HTTP
+    errors surface the endpoint's raw body (a 401 body names the key
+    problem), and an empty catalog is reported as empty. Firebase Gemini
+    has no HTTP catalog (`supportsModelFetch` = false) and says so.
+  - `testProviderConnection(provider, selectedModelId)`: with a chosen
+    model it probes with a minimal chat completion using that EXACT id —
+    a wrong id comes back verbatim from the endpoint. With no model chosen
+    yet, OpenAI-style providers (and Ollama) are probed with the
+    lightweight `/models` call instead of a chat call against a preset;
+    Anthropic / Firebase Gemini keep the catalog-default unary probe.
+- **`domain/model/AgentModels.kt`** — `ModelCatalog` gains a runtime
+  registry: `registerCustomModel(provider, id)` creates a spec bound to
+  that provider; `lookup` / `providerOf` / `allModels` resolve catalog +
+  registered models. `findById` now checks the registry before its
+  unknown-id fallback, so fetched/typed ids behave exactly like catalog
+  models in chat, the orchestrator's per-role resolution, `/model`, and
+  `isModelConfigured`.
+- **`data/local/UserPreferencesStore.kt`** — per-provider custom model id
+  lists persist in DataStore (`providerCustomModels` in
+  `AgentSettingsState`, `custom_models_<PROVIDER>` keys); the ViewModel
+  re-registers them into `ModelCatalog` on every settings emission.
+- **`ui/PiashAgentViewModel.kt`** — new `fetchProviderModels` (merges
+  fetched ids into the persisted list + registry, reports the count) and
+  `useCustomModel` (registers + persists + selects a typed id).
+  `testProviderConnection` now passes the model the user actually chose
+  for that provider (main selection first, then role assignments).
+  Saving OpenAI-Compatible credentials auto-triggers one model fetch.
+- **`ui/screens/SettingsAndSecurityScreen.kt`** — every non-Firebase
+  provider card gains a Models section: the chosen-for-this-provider line,
+  selectable chips (catalog + fetched + typed ids), a free-text Model ID
+  field with **"Use typed model"**, a **"Fetch models"** button, and a
+  caption stating the typed id is what Chat, roles and Test Connection use.
+- **`ui/screens/ChatWorkspaceScreen.kt` / `AgentsSkillsMcpScreens.kt` /
+  `agent/SlashCommandProcessor.kt`** — the Chat model menu, the per-role
+  model menus and `/model` now list `ModelCatalog.allModels()` (catalog +
+  custom), so fetched/typed ids are selectable for chat and every role.
+
+**Must be confirmed on device (not verifiable here):** the chroot build
+compiles; against the user's own apinex endpoint **with his key** (which
+was not requested or used for this fix): "Fetch models" returns that
+endpoint's real ids, saving credentials auto-populates the list, Test
+Connection succeeds with a fetched/typed model selected, and a normal chat
+round-trip with that model answers. If apinex's `/models` shape differs
+from the OpenAI standard, the fetch error banner shows the raw response —
+send it back and the parser gets adjusted.

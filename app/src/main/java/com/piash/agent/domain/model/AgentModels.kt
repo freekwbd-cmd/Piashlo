@@ -1,5 +1,7 @@
 package com.piash.agent.domain.model
 
+import java.util.concurrent.CopyOnWriteArrayList
+
 enum class ProviderType(
     val displayName: String,
     val defaultBaseUrl: String,
@@ -236,10 +238,62 @@ object ModelCatalog {
         )
     )
 
+    // ---------------------------------------------------------------------
+    // Runtime-registered models: ids fetched live from a provider's /models
+    // endpoint, or typed in manually in Settings. Aggregator / self-hosted
+    // endpoints serve model ids that no static catalog can know, so these
+    // specs are created on demand and bound to the provider they came from.
+    // Chat, agent roles and Test Connection all resolve through findById,
+    // so a registered id behaves exactly like a catalog model everywhere.
+    // The persisted copy lives in UserPreferencesStore (providerCustomModels);
+    // the ViewModel re-registers the persisted ids on every settings emission.
+    // ---------------------------------------------------------------------
+    private val dynamicModels = CopyOnWriteArrayList<AiModelSpec>()
+
+    /**
+     * Registers [modelId] as a selectable model of [provider] and returns its
+     * spec. Idempotent: a catalog model with the same provider+id wins and is
+     * returned unchanged; re-registering an existing dynamic model is a no-op.
+     */
+    fun registerCustomModel(provider: ProviderType, modelId: String): AiModelSpec {
+        val id = modelId.trim()
+        require(id.isNotBlank()) { "Model id must not be blank." }
+        models.firstOrNull { it.provider == provider && it.id == id }?.let { return it }
+        dynamicModels.firstOrNull { it.provider == provider && it.id == id }?.let { return it }
+        val spec = AiModelSpec(
+            id = id,
+            displayName = id,
+            provider = provider,
+            contextWindowTokens = 128_000,
+            supportsTools = true,
+            supportsVision = false,
+            inputCostPerMillion = 0.0,
+            outputCostPerMillion = 0.0,
+            description = "Custom model — fetched from the endpoint or entered manually (cost not estimated)"
+        )
+        dynamicModels.add(spec)
+        return spec
+    }
+
+    /** Dynamic (fetched / manually entered) specs registered for [provider]. */
+    fun customModelsFor(provider: ProviderType): List<AiModelSpec> =
+        dynamicModels.filter { it.provider == provider }
+
+    /** Curated catalog plus every runtime-registered custom model. */
+    fun allModels(): List<AiModelSpec> = models + dynamicModels
+
+    /** Exact resolution without the unknown-id fallback: catalog first, then dynamic. */
+    fun lookup(id: String): AiModelSpec? =
+        models.firstOrNull { it.id == id }
+            ?: dynamicModels.firstOrNull { it.id == id }
+
+    /** The provider [id] actually belongs to, or null when the id is unknown. */
+    fun providerOf(id: String): ProviderType? = lookup(id)?.provider
+
     fun findById(id: String): AiModelSpec =
         // Unknown or legacy ids (e.g. model names stored by older builds)
         // resolve to the working key-based default, never to a Firebase model.
-        models.firstOrNull { it.id == id }
+        lookup(id)
             ?: models.first { it.id == "deepseek-chat" }
 }
 

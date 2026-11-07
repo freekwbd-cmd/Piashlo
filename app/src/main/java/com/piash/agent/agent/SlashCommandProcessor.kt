@@ -78,14 +78,14 @@ object SlashCommandProcessor {
 
             "/model" -> {
                 if (arg.isBlank()) {
-                    val listMd = ModelCatalog.models.joinToString("\n") { m ->
+                    val listMd = ModelCatalog.allModels().joinToString("\n") { m ->
                         "- **`${m.id}`** (${m.displayName} • ${m.provider.badge}) — $${m.inputCostPerMillion}/1M in"
                     }
                     SlashCommandAction.ImmediateReply(
                         "### Available Models\nCurrent model: **`${currentConversation?.modelId ?: "deepseek-chat"}`**\n\n$listMd\n\nUsage: `/model <model_id>`"
                     )
                 } else {
-                    val match = ModelCatalog.models.firstOrNull {
+                    val match = ModelCatalog.allModels().firstOrNull {
                         it.id.equals(arg, ignoreCase = true) || it.displayName.contains(arg, ignoreCase = true)
                     }
                     if (match != null) {
@@ -95,7 +95,7 @@ object SlashCommandProcessor {
                         )
                     } else {
                         SlashCommandAction.ImmediateReply(
-                            "Unknown model `$arg`. Available IDs: ${ModelCatalog.models.joinToString { "`${it.id}`" }}"
+                            "Unknown model `$arg`. Available IDs: ${ModelCatalog.allModels().joinToString { "`${it.id}`" }}\n\nAggregator endpoints serve ids no catalog can know — fetch or type the exact ID in **Settings > AI Providers**, then it will work here too."
                         )
                     }
                 }

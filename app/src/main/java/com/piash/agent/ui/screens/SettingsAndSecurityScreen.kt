@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +61,7 @@ import com.piash.agent.data.local.AgentSettingsState
 import com.piash.agent.data.local.AuditLogEntity
 import com.piash.agent.data.local.ConversationEntity
 import com.piash.agent.data.local.MemoryEntryEntity
+import com.piash.agent.domain.model.ModelCatalog
 import com.piash.agent.domain.model.PermissionPolicy
 import com.piash.agent.domain.model.ProviderType
 import com.piash.agent.ui.PiashAgentViewModel
@@ -141,6 +143,7 @@ fun SettingsAndSecurityScreen(
 
                     items(ProviderType.entries) { provider ->
                         var apiKeyInput by remember { mutableStateOf("") }
+                        var manualModelInput by remember(provider) { mutableStateOf("") }
                         var endpointInput by remember(provider) {
                             mutableStateOf(viewModel.keyVault.getEndpointUrl(provider))
                         }
@@ -220,6 +223,74 @@ fun SettingsAndSecurityScreen(
                                     ) {
                                         Text("Save to Keystore")
                                     }
+
+                                    // Models for this provider: catalog entries plus
+                                    // ids fetched from the endpoint or typed in by
+                                    // hand. The list is suggestions — any typed id
+                                    // can be selected and is what Chat, the agent
+                                    // roles and Test Connection actually use.
+                                    val providerModelIds = (
+                                        ModelCatalog.models.filter { it.provider == provider }.map { it.id } +
+                                            (settings.providerCustomModels[provider] ?: emptyList())
+                                        ).distinct()
+                                    val chosenForProvider = (
+                                        listOf(settings.selectedModelId) + settings.agentModels.values
+                                        ).firstOrNull { ModelCatalog.providerOf(it) == provider }
+
+                                    Spacer(Modifier.height(4.dp))
+                                    Text("Models", style = MaterialTheme.typography.labelMedium, color = CyanAccent)
+                                    Text(
+                                        text = "Chosen for this provider: ${chosenForProvider ?: "none yet"}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (providerModelIds.isNotEmpty()) {
+                                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            items(providerModelIds, key = { it }) { mid ->
+                                                FilterChip(
+                                                    selected = mid == chosenForProvider,
+                                                    onClick = { viewModel.selectModel(mid) },
+                                                    label = {
+                                                        Text(
+                                                            mid,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                    OutlinedTextField(
+                                        value = manualModelInput,
+                                        onValueChange = { manualModelInput = it },
+                                        label = { Text("Model ID — type any model this endpoint serves") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                viewModel.useCustomModel(provider, manualModelInput)
+                                                manualModelInput = ""
+                                            }
+                                        ) {
+                                            Text("Use typed model", style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        if (viewModel.providerGateway.supportsModelFetch(provider)) {
+                                            OutlinedButton(
+                                                onClick = { viewModel.fetchProviderModels(provider) },
+                                                modifier = Modifier.testTag("fetch_models_${provider.name.lowercase()}")
+                                            ) {
+                                                Text("Fetch models", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                    }
+                                    Text(
+                                        text = "“Fetch models” reads the endpoint's live model list. “Use typed model” saves the typed ID and selects it — Chat, agent roles and Test Connection will use exactly that ID.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
                         }

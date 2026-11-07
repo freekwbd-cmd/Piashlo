@@ -214,6 +214,16 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             bootstrapWorkspace()
         }
+        // Fetched / manually entered model ids persist in preferences; keep
+        // the ModelCatalog dynamic registry in sync so chat, agent roles and
+        // Test Connection resolve them exactly like catalog models.
+        viewModelScope.launch {
+            settingsState.collect { state ->
+                state.providerCustomModels.forEach { (provider, ids) ->
+                    ids.forEach { id -> ModelCatalog.registerCustomModel(provider, id) }
+                }
+            }
+        }
     }
 
     private suspend fun bootstrapWorkspace() = withContext(Dispatchers.IO) {
@@ -1314,12 +1324,76 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
             keyVault.saveEndpointUrl(provider, endpointUrl)
         }
         _statusBanner.value = "Secured ${provider.displayName} credentials in Android Keystore."
+        // Aggregator endpoints serve model ids no catalog can know — pull the
+        // endpoint's live list right away so the user can pick a real one.
+        if (provider == ProviderType.OPENAI_COMPATIBLE) {
+            fetchProviderModels(provider)
+        }
+    }
+
+    /**
+     * Fetches the live model list from [provider]'s endpoint and merges the
+     * returned ids into that provider's persisted custom-model list, so they
+     * become selectable in Settings, Chat and the agent-role pickers.
+     */
+    fun fetchProviderModels(provider: ProviderType) {
+        viewModelScope.launch {
+            _statusBanner.value = "Fetching model list from ${provider.displayName}…"
+            providerGateway.fetchProviderModels(provider)
+                .onSuccess { ids ->
+                    ids.forEach { ModelCatalog.registerCustomModel(provider, it) }
+                    val merged = ((settingsState.value.providerCustomModels[provider] ?: emptyList()) + ids).distinct()
+                    preferencesStore.setProviderCustomModels(provider, merged)
+                    _statusBanner.value =
+                        "${provider.displayName}: fetched ${ids.size} model(s) from the endpoint. " +
+                            "Pick one under Models in this card, or in the Chat model selector."
+                }
+                .onFailure { err ->
+                    _errorBanner.value = "${provider.displayName} model fetch failed: ${err.localizedMessage}"
+                }
+        }
+    }
+
+    /**
+     * "Type any model" entry: registers [rawModelId] for [provider], persists
+     * it in that provider's custom list, and selects it as the active model —
+     * the catalog list is suggestions, never a cage.
+     */
+    fun useCustomModel(provider: ProviderType, rawModelId: String) {
+        val id = rawModelId.trim()
+        if (id.isBlank()) {
+            _errorBanner.value = "Type a model ID first."
+            return
+        }
+        ModelCatalog.registerCustomModel(provider, id)
+        viewModelScope.launch {
+            val current = settingsState.value.providerCustomModels[provider] ?: emptyList()
+            if (id !in current) {
+                preferencesStore.setProviderCustomModels(provider, current + id)
+            }
+        }
+        selectModel(id)
+        _statusBanner.value = "Using custom model '$id' (${provider.displayName})."
+    }
+
+    /**
+     * The model the user has actually chosen that belongs to [provider] —
+     * the main Chat selection first, then any agent-role assignment — or
+     * null when nothing for this provider has been chosen yet.
+     */
+    private fun selectedModelForProvider(provider: ProviderType): String? {
+        val state = settingsState.value
+        val candidates = buildList {
+            add(state.selectedModelId)
+            addAll(state.agentModels.values)
+        }
+        return candidates.firstOrNull { ModelCatalog.providerOf(it) == provider }
     }
 
     fun testProviderConnection(provider: ProviderType) {
         viewModelScope.launch {
             _statusBanner.value = "Testing connection to ${provider.displayName}…"
-            val res = providerGateway.testProviderConnection(provider)
+            val res = providerGateway.testProviderConnection(provider, selectedModelForProvider(provider))
             res.onSuccess { msg ->
                 _statusBanner.value = msg
             }.onFailure { err ->

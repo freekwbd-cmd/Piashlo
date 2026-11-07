@@ -227,21 +227,185 @@ class AiProviderGateway(
     }
 
     /**
-     * Tests connectivity and authentication for the given provider.
+     * Whether [provider]'s live model catalog can be listed over HTTP.
+     * OpenAI-style providers expose `GET /models`; Ollama exposes
+     * `GET /api/tags`. The Firebase Gemini provider has no HTTP catalog —
+     * its models are managed by the Firebase SDK.
      */
-    suspend fun testProviderConnection(provider: ProviderType): Result<String> = withContext(Dispatchers.IO) {
+    fun supportsModelFetch(provider: ProviderType): Boolean = when (provider) {
+        ProviderType.OPENAI,
+        ProviderType.DEEPSEEK,
+        ProviderType.OPENROUTER,
+        ProviderType.OPENAI_COMPATIBLE,
+        ProviderType.GOOGLE_GEMINI_API,
+        ProviderType.ANTHROPIC_CLAUDE,
+        ProviderType.OLLAMA -> true
+        ProviderType.GOOGLE_GEMINI -> false
+    }
+
+    /**
+     * Fetches the REAL model ids [provider]'s endpoint serves, using the
+     * saved key and base URL from the vault. Aggregator endpoints
+     * (Together-style gateways, OpenRouter, self-hosted) serve ids that no
+     * static catalog can know — this is the source of truth for them.
+     *
+     * Failures are honest: HTTP errors surface the endpoint's own response
+     * body (a 401 body says the key is wrong), malformed JSON is reported
+     * as malformed, and an empty catalog is reported as empty.
+     */
+    suspend fun fetchProviderModels(provider: ProviderType): Result<List<String>> =
+        withContext(Dispatchers.IO) {
+            try {
+                if (!supportsModelFetch(provider)) {
+                    throw IllegalStateException(
+                        "Model list fetch is not available for ${provider.displayName} — " +
+                            "its models are managed by the Firebase SDK, not an HTTP catalog."
+                    )
+                }
+                val baseUrl = keyVault.getEndpointUrl(provider).trimEnd('/')
+                val request = if (provider == ProviderType.OLLAMA) {
+                    Request.Builder().url("$baseUrl/tags").get().build()
+                } else {
+                    val apiKey = keyVault.getApiKey(provider)
+                    require(apiKey.isNotBlank()) {
+                        "${provider.displayName} API key is not configured. Open Settings > AI Providers to save your key in Android Keystore first."
+                    }
+                    val builder = Request.Builder().url("$baseUrl/models").get()
+                    when (provider) {
+                        ProviderType.ANTHROPIC_CLAUDE -> builder
+                            .header("x-api-key", apiKey)
+                            .header("anthropic-version", "2023-06-01")
+                        else -> builder.header("Authorization", "Bearer $apiKey")
+                    }
+                    builder.build()
+                }
+
+                httpClient.newCall(request).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (!resp.isSuccessful) {
+                        throw IllegalStateException("${provider.displayName} HTTP ${resp.code}: ${raw.take(240)}")
+                    }
+                    val ids = if (provider == ProviderType.OLLAMA) {
+                        parseOllamaModelNames(raw)
+                    } else {
+                        parseOpenAiModelIds(raw)
+                    }
+                    if (ids.isEmpty()) {
+                        throw IllegalStateException(
+                            if (provider == ProviderType.OLLAMA) {
+                                "Ollama returned an empty model list — no models are installed on that host yet (pull one first, e.g. `ollama pull llama3`)."
+                            } else {
+                                "${provider.displayName} returned an empty model list — the /models response contained no model ids."
+                            }
+                        )
+                    }
+                    Result.success(ids)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Model fetch failed for ${provider.name}", e)
+                Result.failure(e)
+            }
+        }
+
+    /**
+     * Parses an OpenAI-style model list: `{"data":[{"id": ...}, ...]}`.
+     * Tolerates a top-level `models` array, plain-string entries, and
+     * entries carrying `name` instead of `id`. Throws with a readable
+     * message when the body is not JSON at all; never crashes on missing
+     * or mistyped fields.
+     */
+    private fun parseOpenAiModelIds(raw: String): List<String> {
+        val root = try {
+            JSONObject(raw)
+        } catch (e: Exception) {
+            throw IllegalStateException("Model list response was not valid JSON: ${raw.take(160)}")
+        }
+        val data = root.optJSONArray("data") ?: root.optJSONArray("models") ?: return emptyList()
+        val ids = LinkedHashSet<String>()
+        for (i in 0 until data.length()) {
+            when (val item = data.opt(i)) {
+                is JSONObject -> {
+                    val id = item.optString("id").ifBlank { item.optString("name") }
+                    if (id.isNotBlank()) ids.add(id)
+                }
+                is String -> if (item.isNotBlank()) ids.add(item)
+            }
+        }
+        return ids.toList()
+    }
+
+    /** Parses Ollama's `GET /api/tags`: `{"models":[{"name": ...}, ...]}`. */
+    private fun parseOllamaModelNames(raw: String): List<String> {
+        val root = try {
+            JSONObject(raw)
+        } catch (e: Exception) {
+            throw IllegalStateException("Ollama model list response was not valid JSON: ${raw.take(160)}")
+        }
+        val models = root.optJSONArray("models") ?: return emptyList()
+        val names = LinkedHashSet<String>()
+        for (i in 0 until models.length()) {
+            val item = models.optJSONObject(i) ?: continue
+            val name = item.optString("name").ifBlank { item.optString("model") }
+            if (name.isNotBlank()) names.add(name)
+        }
+        return names.toList()
+    }
+
+    /**
+     * Tests connectivity and authentication for the given provider.
+     *
+     * When [selectedModelId] — the model the user has actually chosen for
+     * this provider — is given, the probe is a minimal chat completion with
+     * that EXACT model id (a wrong id comes back verbatim from the endpoint,
+     * e.g. "Model 'x' not found"). When no model is chosen yet, OpenAI-style
+     * providers are probed with the lightweight `GET /models` instead of a
+     * chat call against a catalog preset the endpoint may not serve;
+     * providers without an HTTP catalog (Anthropic, Firebase Gemini) fall
+     * back to a unary probe with their catalog default.
+     */
+    suspend fun testProviderConnection(
+        provider: ProviderType,
+        selectedModelId: String? = null
+    ): Result<String> = withContext(Dispatchers.IO) {
         val start = System.currentTimeMillis()
         try {
-            val defaultModel = ModelCatalog.models.firstOrNull { it.provider == provider }
-                ?: ModelCatalog.models.first()
-            val reply = generateUnary(
-                modelId = defaultModel.id,
-                systemPrompt = "You are a connectivity diagnostic responder.",
-                userPrompt = "Reply with the exact word ONLINE.",
-                timeoutMs = 30_000L
-            )
-            val elapsed = System.currentTimeMillis() - start
-            Result.success("${provider.displayName} connected (${elapsed}ms): ${reply.take(60).trim()}")
+            if (selectedModelId != null) {
+                val spec = ModelCatalog.lookup(selectedModelId)
+                require(spec != null && spec.provider == provider) {
+                    "Selected model '$selectedModelId' does not belong to ${provider.displayName}."
+                }
+                val reply = generateUnary(
+                    modelId = selectedModelId,
+                    systemPrompt = "You are a connectivity diagnostic responder.",
+                    userPrompt = "Reply with the exact word ONLINE.",
+                    timeoutMs = 30_000L
+                )
+                val elapsed = System.currentTimeMillis() - start
+                Result.success(
+                    "${provider.displayName} connected (${elapsed}ms) with model '${spec.id}': ${reply.take(60).trim()}"
+                )
+            } else if (supportsModelFetch(provider) && provider != ProviderType.ANTHROPIC_CLAUDE) {
+                val ids = fetchProviderModels(provider).getOrThrow()
+                val elapsed = System.currentTimeMillis() - start
+                Result.success(
+                    "${provider.displayName} connected (${elapsed}ms): endpoint lists ${ids.size} model(s)" +
+                        " — e.g. ${ids.take(3).joinToString(", ")}. " +
+                        "Pick or type one in this card (or in Chat), then test again to probe a chat call with it."
+                )
+            } else {
+                val defaultModel = ModelCatalog.models.firstOrNull { it.provider == provider }
+                    ?: ModelCatalog.models.first()
+                val reply = generateUnary(
+                    modelId = defaultModel.id,
+                    systemPrompt = "You are a connectivity diagnostic responder.",
+                    userPrompt = "Reply with the exact word ONLINE.",
+                    timeoutMs = 30_000L
+                )
+                val elapsed = System.currentTimeMillis() - start
+                Result.success("${provider.displayName} connected (${elapsed}ms): ${reply.take(60).trim()}")
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
