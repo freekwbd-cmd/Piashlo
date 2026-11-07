@@ -8,7 +8,10 @@ Desktop AI coding tools assume you own a computer. In countries like Bangladesh,
 
 You bring your own API key from any OpenAI-compatible provider (including free tiers such as Google AI Studio). Your keys stay on your phone and are never exported.
 
-## Features
+2. **Modular AI Provider Gateway (`providers/AiProviderGateway.kt`)**:
+   - **Google Gemini (`gemini-2.5-flash`, `gemini-2.5-flash-lite`, `gemini-2.0-flash`)**: With the user's own AI Studio API key via Google's OpenAI-compatible endpoint. A Firebase AI Logic path (`gemini-2.5-pro`) is also present for builds that ship a real Firebase configuration.
+   - **Anthropic Claude**, **OpenAI**, **DeepSeek**, **OpenRouter**, **Ollama (LAN)**, and **OpenAI-Compatible Endpoints**: User-configurable via AES-256-GCM **Android Keystore** credential encryption (`SecureKeyVault.kt`).
+   - Per-agent role model selection, live connection testing, token estimation, and USD session cost tracking.
 
 - **Real project work** — create, read and edit files in real projects through a chat-based agent
 - **Real Git via JGit** — clone, branch, commit and push without leaving the app

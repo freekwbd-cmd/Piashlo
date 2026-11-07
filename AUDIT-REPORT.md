@@ -90,6 +90,122 @@ Resulting first-run behavior: the app opens fully with every screen browsable; t
 
 Run in the NetHunter chroot: `unzip` the package, then `bash build.sh`. First run downloads ~1–1.5 GB of toolchain/SDK/dependencies; later runs reuse `~/.piashagent-build-tools` and the Gradle cache.
 
+## 5. Phase 1 — foundation cleanup (2026-11-07, this round)
+
+Three items from the post-adoption roadmap. This section supersedes misleading-items
+#1 and #3 in §1: both are now fixed, not just fenced.
+
+### Item 4 — Fabricated model names removed; provider readiness is honest
+
+- `domain/model/AgentModels.kt` —
+  - The three invented Firebase model IDs (`gemini-3.8-flash`, `gemini-3.5-flash-lite`,
+    `gemini-4-argon`) are **gone**. In their place:
+    - New provider type **`GOOGLE_GEMINI_API`** ("Google Gemini (API Key)"):
+      key-based, routed through Google's OpenAI-compatible endpoint
+      (`https://generativelanguage.googleapis.com/v1beta/openai`) with the user's
+      own AI Studio key — the Gemini path that actually works on self-built installs.
+      Models: **`gemini-2.5-flash`**, **`gemini-2.5-flash-lite`**, **`gemini-2.0-flash`** (all real).
+    - One Firebase-path entry remains so the preserved Firebase provider stays
+      selectable/testable: **`gemini-2.5-pro`** (real) under `GOOGLE_GEMINI`.
+  - Anthropic updated to current real IDs: **`claude-sonnet-4-5`**, **`claude-haiku-4-5`**
+    (replacing `claude-sonnet-4-20250514`, `claude-3-5-haiku-latest`).
+  - OpenAI updated to the well-known flagships: **`gpt-4o`**, **`gpt-4o-mini`**
+    (replacing `gpt-4.1`, `o3-mini`). DeepSeek (`deepseek-chat` / `deepseek-reasoner`)
+    was already real. OpenRouter's free-form entry left untouched, per plan.
+  - `ModelCatalog.findById` fallback: unknown/legacy ids now resolve to
+    `deepseek-chat` (the working key-based default) instead of `models.first()`,
+    so stale model ids stored by older builds can no longer land on a Firebase model.
+- `security/SecureKeyVault.kt` — `hasApiKey(GOOGLE_GEMINI)` no longer hardcodes
+  `true`. It now returns `isFirebaseConfigured()`: whether a Firebase app actually
+  initialized in this build (`FirebaseApp.getApps(...)` non-empty). In this
+  google-services-less build that is `false`, so Settings tells the truth.
+  Settings' Gemini status line now reads "Configured in this build (Firebase AI
+  Logic)" or "Not configured in this build — use “Google Gemini (API Key)”…"
+  instead of the blanket "Provisioned via Firebase AI Logic & App Check".
+- `providers/AiProviderGateway.kt` — `GOOGLE_GEMINI_API` added to the
+  OpenAI-compatible branch of `streamCompletion` (the unary path already fell
+  through to it); `getGeminiModel` fallback renamed to `gemini-2.5-flash`; the
+  "…or switch to Google Gemini" hints in the key-missing errors replaced with
+  honest "select a model from a provider you have configured" guidance.
+- Stale fake-id references swept everywhere else: entity defaults
+  (`ConversationEntity.modelId`, `MessageEntity.modelUsed` → `deepseek-chat`,
+  provider default → `DEEPSEEK`), `/model` help text and the three slash-command
+  fallbacks, the first-run welcome message (it advertised "Google Gemini 3.8
+  Flash via Firebase AI Logic" as the engine; it now names the DeepSeek default
+  and the configurable providers), README §2, and the unit tests
+  (`/model gemini-2.5-flash`, `findById("gemini-2.5-flash")`).
+
+### Item 5 — Package rename `com.example` → `com.piash.agent`
+
+- `app/build.gradle.kts`: `namespace` and `applicationId` are now
+  **`com.piash.agent`** (applicationId was `com.aistudio.piashagent.kxmpzq`).
+- Source trees moved with `git mv`: `app/src/{main,test,androidTest}/java/com/example/`
+  → `com/piash/agent/`; every `package`/`import`/fully-qualified reference
+  (including `com.example.R`, `com.example.BuildConfig`, inline qualified names
+  in the orchestrator and workspace engine, and both test classes) rewritten.
+  Post-rename grep for `com.example` / `com.aistudio` across the whole tree:
+  **zero hits** (this report's history sections are the only place the old name
+  is still mentioned, as history). Manifest activity is relative (`.MainActivity`)
+  and the visible app name "PiashAgent" is unchanged.
+- Consequence, expected and accepted: the app now installs as a **new app**.
+  The user already had to uninstall the AI Studio build once (different signing
+  key, §2), so no additional data is lost — provider keys still need one
+  re-entry in Settings, exactly as before. Room DB name, DataStore name, and
+  vault prefs name were deliberately left unchanged.
+
+### Item 7 — Backup / Restore (SAF .zip)
+
+- New `data/BackupManager.kt` + ViewModel actions `exportBackupToUri` /
+  `importBackupFromUri`, wired in Settings → "Theme & Costs" → Usage card via
+  `ActivityResultContracts.CreateDocument("application/zip")` /
+  `OpenDocument`. The old clipboard-only "Export Workspace Backup JSON"
+  (projects + memories, no restore) was removed in favor of this.
+- **Export** writes `piashagent-backup.zip` containing: `backup.json` manifest,
+  `data/conversations.json` + `data/messages.json` (full Room export),
+  `data/projects.json` (project metadata), `data/memories.json`,
+  `data/skills.json` (skill entities), the on-disk `skills/<id>/SKILL.md`
+  files, and `data/settings.json` (theme/accent, selected + per-role models,
+  agent limits, per-tool permission policies, and custom provider endpoint
+  URLs). **API keys are never exported** — keys exist only in the Keystore
+  vault, which the backup code never reads; the UI caption states this, and
+  the restore summary reminds the user to re-enter keys.
+- **Import validates before it mutates**: the whole archive is read and every
+  JSON section parsed first (manifest `app`/`formatVersion` check, structural
+  parse of all sections, skill paths restricted to `skills/<id>/SKILL.md`
+  with a traversal-safe id, per-entry/total size caps). Any failure aborts
+  with nothing applied and an honest error banner. On success it upserts
+  projects/conversations/messages/memories, rewrites skill files under the
+  current `filesDir` (entity `filePath` recomputed — absolute paths from
+  another install are never trusted), and reapplies settings + endpoints
+  through the existing `UserPreferencesStore` / vault setters. Success and
+  failure are both reported via the existing banner system with real counts.
+- Settings' About card no longer hardcodes a stale "v1.0.0"; it shows
+  `BuildConfig.VERSION_NAME`.
+
+### Version & packaging
+
+- versionCode **2 → 3**, versionName **1.1 → "1.2"**.
+- `build.sh` is unchanged (the proven script: JDK 17 → Gradle 9.3.1 → SDK 36.1,
+  ARM64 aapt2 override, APK → `/sdcard/Download/PiashAgent.apk`).
+- New package: `piashlo-v2-build.zip` (project + `build.sh` at root).
+
+### Verification status for Phase 1
+
+Verified statically here: full-tree greps (`com.example`, `com.aistudio`,
+removed fake ids incl. tests/README), package-vs-directory consistency for
+every Kotlin file, import resolution for all new/changed code by inspection,
+exhaustive-`when` sweep over `ProviderType` (the new enum entry is routed in
+both gateway paths), null-safety review of the backup parser (parse-then-apply
+ordering), `bash -n build.sh`, and zip integrity (`unzip -t`).
+**Not verified here**: compilation and runtime behavior — Gradle still cannot
+run in this sandbox (loopback block), so the chroot build remains the compile
+test, and the first device run should exercise: Settings provider badges
+(Gemini Firebase = "Not configured", Gemini API Key accepts a key and its
+Test Connection), a chat on `gemini-2.5-flash` with an AI Studio key, backup
+export → uninstall/reinstall → import round-trip.
+
+---
+
 ## 4. Verification — what was and was not checked
 
 Verified here (static):
