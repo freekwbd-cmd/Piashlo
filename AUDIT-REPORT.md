@@ -1,0 +1,103 @@
+# PiashAgent (Piashlo) — Audit Report & Fix Record
+
+Date: 2026-11-07 · Auditor: Muse (adopting the repo as the main PiashAgent line)
+Base: `freekwbd-cmd/Piashlo` @ 8eb2d05 → fixes committed as 1bf6225
+Verdict scale: **REAL** = working implementation · **PARTIAL** = works, with a named limitation · **UI-ONLY** = presentation without backing logic.
+
+---
+
+## 1. Per-area audit
+
+### AI Provider Gateway — REAL (one path broken by design, now fenced)
+`providers/AiProviderGateway.kt`
+- Anthropic (`POST /v1/messages`, `x-api-key`), OpenAI / DeepSeek / OpenRouter / OpenAI-compatible (`POST /chat/completions`, Bearer), Ollama (`POST /api/chat`) are genuine OkHttp implementations with per-provider keys/endpoints from the Keystore vault, 30–60s timeouts, and human-readable "key not configured" errors.
+- **Google Gemini via Firebase AI Logic was the broken default**: every role and the main model defaulted to it, and on any sideloaded/self-built install it dies with "Firebase App Check token is invalid" (App Check attestation cannot pass outside the Play/AI-Studio distribution, and this repo ships no `google-services.json`). Fixed — see §2.
+- Note: non-Gemini "streaming" is progressive chunked emission of a unary response (except Gemini, which truly streams). Honest limitation, not fake — output is real provider text.
+
+### Agent loop & multi-agent orchestrator — REAL / PARTIAL
+`agent/AgentOrchestrator.kt`
+- `executeAgentLoop`: REAL iterative loop — context collection (workspace walk, skills, memory, history) → streamed model call → `<tool_call>{json}</tool_call>` extraction → permission gate (`CompletableDeferred` + approval dialog, DENY/ASK/AUTO policies) → real tool execution → results fed back into the next iteration → token/cost accounting → persisted transcript.
+- `runMultiAgentOrchestration`: PARTIAL — Research (real `project_inspect` tool) → Planner (one real LLM call whose single response is sectioned as Planner/Coding/Review output) → Coding (real tool execution with a real file-lock conflict guard) → "Review/Testing" run local diagnostics tools; the Review and Testing *roles* do not make independent LLM calls. The dashboard statuses for those two roles are choreography around real local checks. It works, but it is a pipeline with one synthesis call, not six independent agents.
+
+### Tool registry (30 tools) — REAL, with three PARTIAL exceptions
+`tools/ToolRegistry.kt` + `execution/NativeWorkspaceEngine.kt`. Every execution writes a Room audit record.
+- **File tools (11)** — REAL: read/create/edit/delete/list/search/search_code/find_references/rename/move/create_folder, all behind `SecureKeyVault.resolveSafeProjectFile` canonical-path sandbox checks; create/edit/delete produce real unified diffs.
+- **Code tools (5)** — PARTIAL: `generate_diff`/`apply_patch` real (positional line diff, not LCS); `syntax_diagnostics` is bracket-balance + JSON-parse heuristics, not a compiler; `code_analysis` is regex LOC/type/function counting; `code_review` = diagnostics + diff concatenation. Useful, shallow.
+- **Project tools (4)** — REAL: inspect/init (writes real kotlin/python/react starter templates)/dependency_inspect (reads real manifests). `run_task` — PARTIAL by honest design: a fixed built-in command interpreter (`status/diff/log/commit/branch/ls/cat/verify/analyze/test/eval/env`) in the sandbox; it refuses shell/apt/su outright with an explanation. It is NOT arbitrary code execution, and the app says so.
+- **Git tools (5)** — PARTIAL, and the naming oversells: this is a **home-grown snapshot VCS** in `.piash_git/` (JSON HEAD snapshot + commit log). Status/diff/log/commit genuinely work against snapshots — but it is **not Git**: no `.git` interop, no remote push/pull, and branch switching changes only a label (file contents are not per-branch). Do not rely on it for real Git workflows.
+- **Web tools (3)** — PARTIAL: `fetch_webpage` REAL (HTTP fetch + tag stripping). `web_search` is a Wikipedia summary lookup with citation, not a general search engine. `docs_lookup` returns a canned static text block — the only genuinely canned tool.
+- **Android tools (2)** — REAL (system clipboard; sandbox storage metrics).
+
+### Skills system — REAL
+`skills/SkillsManager.kt` — exactly the 20 specified built-in skills, each materialized as a real `filesDir/skills/<id>/SKILL.md` file + Room entity; enabled skills' instructions are injected into the agent system prompt; SKILL.md import parses frontmatter, writes the file, and regex-sanitizes known instruction-override patterns; toggle/delete act on real files (toggle re-materializes a missing file before claiming enabled).
+
+### MCP client — REAL (HTTP transport)
+`mcp/McpClientManager.kt` — genuine JSON-RPC 2.0 over HTTP: `initialize`, `tools/list`, `resources/list`, `prompts/list`, `tools/call`, with trust gating (untrusted servers cannot invoke tools). The built-in "loopback server" is a local in-app responder with 3 real local tools (workspace summary, device telemetry, JSON validation) — functional, but it is an in-process simulation, not a separate server process. No stdio/SSE transports (expected on Android).
+
+### Code editor — REAL (basic)
+`ui/screens/ProjectAndEditorScreens.kt` — multi-tab `BasicTextField` editor bound to `viewModel.updateActiveEditorContent`, with file open/save via the ViewModel, find & replace fields, and diff preview components (`ui/components/MarkdownAndDiffComponents.kt`). Plain-text editing only: no syntax highlighting engine. REAL as a text editor; PARTIAL against the spec's highlighting ambition.
+
+### Memory (3 levels) — REAL
+`data/local/Entities.kt`, `PiashDao.kt`, `PiashDatabase.kt` — Room tables for projects, conversations, messages, memories (level + scope), skills, MCP servers, and audit logs. Conversation memory auto-written per turn; project/user levels editable in Settings; memory screen + clear controls wired to real DAO deletes. The ViewModel actively refuses to store secrets in memory ("Never store API keys… Use the Android Keystore Vault").
+
+### Permissions & audit — REAL
+Per-tool policy overrides (AUTO_ALLOW / ASK_APPROVAL / DENY) persisted in DataStore (`policy_<tool>` keys), enforced in the orchestrator before execution, with an approval dialog showing a pre-execution diff for file mutations; every tool run (allowed/denied/failed) lands in the Room audit log shown in Settings.
+
+### Credential storage — REAL, one caveat
+`security/SecureKeyVault.kt` — AES-256-GCM via Android Keystore (`PiashAgentMasterKeyAlias_v1`), ciphertext in private SharedPreferences, masked display. Caveat: if the Keystore throws (only seen under Robolectric/JVM tests), it falls back to Base64 storage prefixed `FALLBACK:` — on a real device the Keystore path is used, but the fallback means "Keystore-encrypted" is not unconditional.
+
+### Misleading items found (honest list)
+1. **Fake Gemini model names**: `gemini-3.8-flash`, `gemini-3.5-flash-lite`, `gemini-4-argon` in `ModelCatalog` (and used in `/model` help text) do not exist as Google models. They only ever "worked" because the AI Studio backend mapped them. Left in the catalog (the Firebase provider is preserved), but no default points at them anymore.
+2. **"Git" naming** — see above: snapshot VCS, not Git.
+3. `SecureKeyVault.hasApiKey(GOOGLE_GEMINI)` hardcodes `true` ("provisioned"), so Settings always showed Gemini as ready even while every call failed. The gateway now fails with guidance, so the Test Connection button tells the truth even though the badge logic is unchanged.
+4. The reCAPTCHA **site key** in `res/values/firebase_applet_config.xml` (`6Lc1…UaTPD6Sj`) is a public-by-design App Check site key, not a secret.
+
+### Security scan — clean
+Pattern scan of the full tree (excluding `.git`) for `sk-…`, `AIza…`, `ghp_…`, PEM blocks, and inline key assignments: **no committed API keys or tokens**. `.env.example` contains comments only; `.env` and `debug.keystore` are gitignored and absent. Nothing had to be removed.
+
+---
+
+## 2. The Firebase fix (commit 1bf6225)
+
+Problem: fresh installs defaulted to Firebase Gemini for the main model and **all six** agent roles; on this phone every call failed with a raw App Check error and the in-chat error hint even advised "switch to Google Gemini 3.8 Flash".
+
+Changes (surgical — 5 files, +64/−14):
+1. `data/local/UserPreferencesStore.kt` — fresh-install default model `gemini-3.8-flash` → **`deepseek-chat`** (both the state default and the DataStore fallback).
+2. `domain/model/AgentModels.kt` — all six `AgentRole.defaultModelId` → `deepseek-chat` (real model, one key covers every role; change per-role in Settings anytime).
+3. `providers/AiProviderGateway.kt` —
+   - Key-based providers (OpenAI, DeepSeek, OpenRouter, Anthropic, OpenAI-compatible, Ollama) **never touch any Firebase code** — this was already true structurally and remains so.
+   - `requireFirebaseReady()` fail-fast before any Gemini call when no Firebase app is configured.
+   - `mapGeminiError()` in the stream, unary, and connection-test paths: App Check / attestation / not-initialized failures become one clear message — *"Google Gemini via Firebase is unavailable in this build… PiashAgent works fully with your own provider key instead — open Settings > AI Providers, save a key…, then select that provider's model"* — never a raw "App Check token is invalid" dead-end.
+   - The Firebase Gemini provider itself is **kept** for anyone with a properly configured Firebase build.
+4. `ui/PiashAgentViewModel.kt` — agent-error hint no longer recommends switching to Gemini.
+5. `app/build.gradle.kts` — versionCode 1 → **2**, versionName 1.0 → **1.1**.
+
+Resulting first-run behavior: the app opens fully with every screen browsable; the default model is DeepSeek; sending a chat before adding a key returns the gateway's existing clear "DeepSeek API key is not configured. Open Settings > AI Providers…" message (banner + in-chat), not a crash or an App Check string.
+
+**google-services.json**: none is committed and none was added. The project already handles its absence cleanly — `googleServices { missingGoogleServicesStrategy = WARN }` in `app/build.gradle.kts` plus `googleServices.missing.passthrough=true` in `gradle.properties` — so Gradle builds pass and Firebase is simply unconfigured at runtime, which the gateway now handles gracefully. (Chosen over shipping a fake placeholder json: a placeholder would make `FirebaseApp.initializeApp` succeed against a nonexistent project and produce *more* confusing network errors.)
+
+**Install note**: our chroot build signs with the auto-generated standard debug key; Gemini's AI Studio build used a different key. Android therefore refuses an in-place update — **uninstall the Gemini-built PiashAgent once, then install this build.** DataStore/Room data does not carry over (expected: provider keys must be re-entered once, in Settings).
+
+---
+
+## 3. Build package
+
+`build.sh` at the repo/zip root adapts the proven PiashAgent on-device script to this project's toolchain:
+- Temurin JDK 17 (aarch64) → Gradle **9.3.1** (matches the wrapper; the repo ships no `gradle-wrapper.jar`, so the standalone distribution is used) → Android SDK via sdkmanager: **platforms;android-36.1** (compileSdk 36 minorApiLevel 1) + **build-tools;36.0.0**, licenses pre-accepted, android-36 fallback attempt.
+- **ARM64 aapt2 step copied faithfully** from the proven template: Commit451 ARM64 build-tools tarball → `-Pandroid.aapt2FromMavenOverride=<arm64 aapt2>` (mandatory — AGP's bundled aapt2 is x86_64 and dies on this phone).
+- Generates the gitignored `debug.keystore` (standard Android debug key) that the project's debug signing config requires.
+- Runs `assembleDebug`, copies the APK to `/sdcard/Download/PiashAgent.apk`, prints SUCCESS/FAILURE with the log tail.
+
+Run in the NetHunter chroot: `unzip` the package, then `bash build.sh`. First run downloads ~1–1.5 GB of toolchain/SDK/dependencies; later runs reuse `~/.piashagent-build-tools` and the Gradle cache.
+
+## 4. Verification — what was and was not checked
+
+Verified here (static):
+- Full source read of the provider gateway, orchestrator, tool registry, workspace engine, skills, MCP, vault, preferences, ViewModel error paths, MainActivity wiring.
+- All edits re-read after application; imports (`FirebaseApp`), null-safety, and Compose/Flow usage checked; no TODO/placeholder introduced; `bash -n build.sh` passes; zip integrity (`unzip -t`) passes.
+- Secrets pattern scan: clean.
+
+NOT verified here (only the device build can confirm):
+- **Compilation.** Gradle cannot run in this sandbox (its daemon needs loopback sockets the sandbox blocks), so the chroot build is the real compile test. Changes were kept minimal and idiomatic to protect this.
+- Runtime behavior of the new defaults and error mapping on the phone (first chat with a DeepSeek/OpenAI key, Gemini test-connection message).
+- sdkmanager availability of the exact `platforms;android-36.1` package in the chroot, and AGP 9.1.1's acceptance of the ARM64 aapt2 override — both follow the previously proven pattern, but if the build log shows otherwise, send the log back and the script gets adjusted.
