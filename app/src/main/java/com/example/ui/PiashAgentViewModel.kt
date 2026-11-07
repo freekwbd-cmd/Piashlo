@@ -689,7 +689,7 @@ class PiashAgentViewModel(application: Application) : AndroidViewModel(applicati
                         id = UUID.randomUUID().toString(),
                         conversationId = conversationId,
                         role = "ASSISTANT",
-                        content = "⚠️ **Agent Execution Error**\n\n`$errMsg`\n\nCheck your provider selection or API key in **Settings > AI Providers**, or switch to **Google Gemini 3.8 Flash**.",
+                        content = "⚠️ **Agent Execution Error**\n\n`$errMsg`\n\nCheck your provider selection or API key in **Settings > AI Providers**, and make sure the selected model belongs to a provider whose key you have saved.",
                         thinkingSummary = "Failed with exception: ${e.javaClass.simpleName}",
                         modelUsed = settingsState.value.selectedModelId
                     )

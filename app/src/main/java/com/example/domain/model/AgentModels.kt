@@ -227,37 +227,37 @@ enum class AgentRole(
         title = "Main Coordinator Agent",
         badge = "MAIN",
         description = "Orchestrates user requests, synthesizes results, and manages tool permissions.",
-        defaultModelId = "gemini-3.8-flash"
+        defaultModelId = "deepseek-chat"
     ),
     PLANNER_AGENT(
         title = "Planner Agent",
         badge = "PLAN",
         description = "Decomposes complex goals into structured step-by-step execution plans.",
-        defaultModelId = "gemini-3.8-flash"
+        defaultModelId = "deepseek-chat"
     ),
     RESEARCH_AGENT(
         title = "Research Agent",
         badge = "RSRCH",
         description = "Searches files, code references, documentation, and web sources.",
-        defaultModelId = "gemini-3.5-flash-lite"
+        defaultModelId = "deepseek-chat"
     ),
     CODING_AGENT(
         title = "Coding Agent",
         badge = "CODE",
         description = "Authors, refactors, and patches project source files with diff previews.",
-        defaultModelId = "gemini-3.8-flash"
+        defaultModelId = "deepseek-chat"
     ),
     REVIEW_AGENT(
         title = "Review Agent",
         badge = "REVW",
         description = "Audits code diffs for bugs, security risks, and style compliance.",
-        defaultModelId = "gemini-3.8-flash"
+        defaultModelId = "deepseek-chat"
     ),
     TESTING_AGENT(
         title = "Testing Agent",
         badge = "TEST",
         description = "Runs syntax diagnostics, static verification, and task checks.",
-        defaultModelId = "gemini-3.5-flash-lite"
+        defaultModelId = "deepseek-chat"
     )
 }
 

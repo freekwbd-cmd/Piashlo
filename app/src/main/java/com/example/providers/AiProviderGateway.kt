@@ -6,6 +6,7 @@ import com.example.domain.model.ModelCatalog
 import com.example.domain.model.ProviderType
 import com.example.security.SecureKeyVault
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import kotlinx.coroutines.CancellationException
@@ -52,12 +53,53 @@ class AiProviderGateway(
     }
 
     private fun getGeminiModel(modelName: String): GenerativeModel {
+        requireFirebaseReady()
         val validName = when {
             modelName.startsWith("gemini-") -> modelName
             else -> "gemini-3.8-flash"
         }
         return geminiModelsCache.getOrPut(validName) {
-            Firebase.ai.generativeModel(validName)
+            try {
+                Firebase.ai.generativeModel(validName)
+            } catch (e: Exception) {
+                throw mapGeminiError(e)
+            }
+        }
+    }
+
+    /**
+     * Firebase AI Logic only works when a valid google-services configuration was
+     * baked into the build AND Firebase App Check can attest the app. Self-built /
+     * sideloaded installs have neither, so fail fast with user guidance instead of
+     * a raw Firebase/App Check stack error.
+     */
+    private fun requireFirebaseReady() {
+        try {
+            FirebaseApp.getInstance()
+        } catch (e: Exception) {
+            throw IllegalStateException(FIREBASE_UNAVAILABLE_GUIDANCE)
+        }
+    }
+
+    /**
+     * Translates low-level Firebase / App Check failures (which surface at request
+     * time as network/permission errors) into one clear, actionable message.
+     * Unrelated Gemini errors pass through untouched.
+     */
+    private fun mapGeminiError(error: Exception): Exception {
+        if (error is IllegalStateException && error.message == FIREBASE_UNAVAILABLE_GUIDANCE) {
+            return error
+        }
+        val chainText = generateSequence<Throwable>(error) { it.cause }
+            .joinToString(" | ") { "${it.javaClass.name}: ${it.message.orEmpty()}" }
+        val markers = listOf(
+            "app check", "appcheck", "firebaseapp", "not initialized",
+            "permission_denied", "recaptcha", "attestation"
+        )
+        return if (markers.any { chainText.contains(it, ignoreCase = true) }) {
+            IllegalStateException(FIREBASE_UNAVAILABLE_GUIDANCE)
+        } else {
+            error
         }
     }
 
@@ -118,7 +160,7 @@ class AiProviderGateway(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Provider ${modelSpec.provider.displayName} inference failed", e)
-            throw e
+            throw if (modelSpec.provider == ProviderType.GOOGLE_GEMINI) mapGeminiError(e) else e
         }
     }.flowOn(Dispatchers.IO)
 
@@ -161,7 +203,7 @@ class AiProviderGateway(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Unary generation failed on ${spec.displayName}", e)
-            throw e
+            throw if (spec.provider == ProviderType.GOOGLE_GEMINI) mapGeminiError(e) else e
         }
     }
 
@@ -327,6 +369,14 @@ class AiProviderGateway(
     }
 
     companion object {
+        const val FIREBASE_UNAVAILABLE_GUIDANCE: String =
+            "Google Gemini via Firebase is unavailable in this build: Firebase App Check " +
+                "could not verify this app. That is expected for sideloaded / self-built installs " +
+                "and cannot be fixed with a Gemini API key. PiashAgent works fully with your own " +
+                "provider key instead — open Settings > AI Providers, save a key for OpenAI, " +
+                "DeepSeek, OpenRouter, Anthropic, or any OpenAI-compatible endpoint, then select " +
+                "that provider's model at the top of the Chat screen."
+
         fun estimateTokens(text: String): Int =
             ((text.length / 3.8).toInt()).coerceAtLeast(1)
 
